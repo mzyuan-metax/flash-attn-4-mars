@@ -24,7 +24,7 @@ from .combine import flash_attn_combine
 from .scheduler import get_scheduler_metadata
 from .fa4_kernel import Fa4Forward, Fa4ForwardHandle
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "flash_attn_func",

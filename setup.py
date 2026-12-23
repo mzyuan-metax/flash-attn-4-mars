@@ -1,7 +1,7 @@
 from setuptools import setup, find_packages
 import os
 
-BASE_VERSION = "0.1.0"
+BASE_VERSION = "0.2.0"
 HPCC_VERSION = os.environ.get("MARS_HPCC_VERSION", "3.10.2.6")
 TORCH_VERSION = os.environ.get("FA4_TORCH_VERSION", "2.13")
 VERSION = os.environ.get(
