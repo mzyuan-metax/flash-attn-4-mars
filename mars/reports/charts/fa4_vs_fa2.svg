@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="620" viewBox="0 0 1160 620">
+<rect width="1160" height="620" fill="#fff"/>
+<text x="580.0" y="26" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="17" fill="#000" font-weight="bold">flash-attn-4-mars vs FlashAttention-2 (same shapes, same run)</text>
+<text x="580.0" y="46" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="11" fill="#666">fp16, Mars GPU, B1 H8; fa4 = native hctlass/cute kernel (v0.2.0); FA2 = flash-attention-mars</text>
+<rect x="120" y="60" width="14" height="14" fill="#d62728"/>
+<text x="140" y="71" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#000">fa4 (v0.2.0)</text>
+<rect x="296" y="60" width="14" height="14" fill="#1f77b4"/>
+<text x="316" y="71" font-family="Helvetica,Arial,sans-serif" font-size="12" fill="#000">FA2 (flash-attention-mars)</text>
+<line x1="90" y1="550.0" x2="1130" y2="550.0" stroke="#e5e5e5" stroke-width="1"/>
+<text x="84" y="554.0" text-anchor="end" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">0</text>
+<line x1="90" y1="450.0" x2="1130" y2="450.0" stroke="#e5e5e5" stroke-width="1"/>
+<text x="84" y="454.0" text-anchor="end" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">20</text>
+<line x1="90" y1="350.0" x2="1130" y2="350.0" stroke="#e5e5e5" stroke-width="1"/>
+<text x="84" y="354.0" text-anchor="end" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">40</text>
+<line x1="90" y1="250.0" x2="1130" y2="250.0" stroke="#e5e5e5" stroke-width="1"/>
+<text x="84" y="254.0" text-anchor="end" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">60</text>
+<line x1="90" y1="150.0" x2="1130" y2="150.0" stroke="#e5e5e5" stroke-width="1"/>
+<text x="84" y="154.0" text-anchor="end" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">80</text>
+<rect x="109.3" y="499.0" width="19.7" height="51.0" fill="#d62728"/>
+<text x="119.1" y="495.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">10.2</text>
+<rect x="133.3" y="411.7" width="19.7" height="138.3" fill="#1f77b4"/>
+<text x="143.2" y="407.7" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">27.7</text>
+<text x="133.3" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S1024</text>
+<text x="133.3" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64</text>
+<rect x="195.9" y="526.1" width="19.7" height="23.9" fill="#d62728"/>
+<text x="205.8" y="522.1" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">4.8</text>
+<rect x="220.0" y="463.1" width="19.7" height="87.0" fill="#1f77b4"/>
+<text x="229.9" y="459.1" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">17.4</text>
+<text x="220.0" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S1024</text>
+<text x="220.0" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64 c</text>
+<rect x="282.6" y="470.3" width="19.7" height="79.7" fill="#d62728"/>
+<text x="292.5" y="466.3" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">15.9</text>
+<rect x="306.7" y="268.6" width="19.7" height="281.4" fill="#1f77b4"/>
+<text x="316.5" y="264.6" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">56.3</text>
+<text x="306.7" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S2048</text>
+<text x="306.7" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64</text>
+<rect x="369.3" y="496.0" width="19.7" height="54.0" fill="#d62728"/>
+<text x="379.1" y="492.0" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">10.8</text>
+<rect x="393.3" y="338.4" width="19.7" height="211.6" fill="#1f77b4"/>
+<text x="403.2" y="334.4" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">42.3</text>
+<text x="393.3" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S2048</text>
+<text x="393.3" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64 c</text>
+<rect x="455.9" y="444.2" width="19.7" height="105.8" fill="#d62728"/>
+<text x="465.8" y="440.2" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">21.2</text>
+<rect x="480.0" y="154.6" width="19.7" height="395.4" fill="#1f77b4"/>
+<text x="489.9" y="150.6" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">79.1</text>
+<text x="480.0" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S4096</text>
+<text x="480.0" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64</text>
+<rect x="542.6" y="473.2" width="19.7" height="76.8" fill="#d62728"/>
+<text x="552.5" y="469.2" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">15.4</text>
+<rect x="566.7" y="217.1" width="19.7" height="332.9" fill="#1f77b4"/>
+<text x="576.5" y="213.1" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">66.6</text>
+<text x="566.7" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S4096</text>
+<text x="566.7" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D64 c</text>
+<rect x="629.3" y="506.4" width="19.7" height="43.6" fill="#d62728"/>
+<text x="639.1" y="502.4" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">8.7</text>
+<rect x="653.3" y="349.5" width="19.7" height="200.5" fill="#1f77b4"/>
+<text x="663.2" y="345.5" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">40.1</text>
+<text x="653.3" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S1024</text>
+<text x="653.3" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128</text>
+<rect x="715.9" y="518.6" width="19.7" height="31.4" fill="#d62728"/>
+<text x="725.8" y="514.6" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">6.3</text>
+<rect x="740.0" y="417.7" width="19.7" height="132.3" fill="#1f77b4"/>
+<text x="749.9" y="413.7" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">26.5</text>
+<text x="740.0" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S1024</text>
+<text x="740.0" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128 c</text>
+<rect x="802.6" y="479.2" width="19.7" height="70.8" fill="#d62728"/>
+<text x="812.5" y="475.2" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">14.2</text>
+<rect x="826.7" y="292.6" width="19.7" height="257.4" fill="#1f77b4"/>
+<text x="836.5" y="288.6" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">51.5</text>
+<text x="826.7" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S2048</text>
+<text x="826.7" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128</text>
+<rect x="889.3" y="500.4" width="19.7" height="49.5" fill="#d62728"/>
+<text x="899.1" y="496.4" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">9.9</text>
+<rect x="913.3" y="255.5" width="19.7" height="294.5" fill="#1f77b4"/>
+<text x="923.2" y="251.5" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">58.9</text>
+<text x="913.3" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S2048</text>
+<text x="913.3" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128 c</text>
+<rect x="975.9" y="448.4" width="19.7" height="101.5" fill="#d62728"/>
+<text x="985.8" y="444.4" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">20.3</text>
+<rect x="1000.0" y="188.9" width="19.7" height="361.1" fill="#1f77b4"/>
+<text x="1009.9" y="184.9" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">72.2</text>
+<text x="1000.0" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S4096</text>
+<text x="1000.0" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128</text>
+<rect x="1062.6" y="476.1" width="19.7" height="73.9" fill="#d62728"/>
+<text x="1072.5" y="472.1" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">14.8</text>
+<rect x="1086.7" y="270.1" width="19.7" height="279.9" fill="#1f77b4"/>
+<text x="1096.5" y="266.1" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="9" fill="#000">56.0</text>
+<text x="1086.7" y="566" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">S4096</text>
+<text x="1086.7" y="579" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="10" fill="#000">D128 c</text>
+<text x="610.0" y="606" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="11" fill="#666">forward TFLOPS (fp16, B1 H8, batch=1, hidden=2048/D heads)</text>
+</svg>

@@ -47,20 +47,25 @@ num_splits>1（split-KV）、fp8、backward（前向包）、`get_scheduler_meta
 | 函数 API | 4 支持 / 13 类门禁拒绝 | [FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
 | 算子 | 47/47 用例通过（fp16/bf16 × D64/D128 × causal × window × softcap × GQA × varlen × combine） | [FA4_PERFORMANCE.md](mars/reports/FA4_PERFORMANCE.md) |
 
-**性能概要**（Mars GPU 真机，fp16，hidden=2048）：
+**性能概要**（Mars GPU 真机，fp16，B1 H8，hidden=2048）：
 
-**总图（跨实现峰值对比）**——同栈注意力算子峰值 TFLOPS 参照：
+**本包 vs FA2（同形状同次实测）**：
 
-![attn_peak_comparison](mars/reports/charts/attn_peak_comparison.svg)
+![fa4_vs_fa2](mars/reports/charts/fa4_vs_fa2.svg)
+
+**优化前后（v1 基线 → v0.2.0）**：
+
+![fa4_optimization](mars/reports/charts/fa4_optimization.svg)
 
 1. **本包最佳 21.16 TFLOPS**（S4096 D64 dense fp16）/ 20.31（S4096 D128）——smem swizzle + LDS 预取 + D128 BN32/2-stage 优化后
 2. **较 v1 基线 8.71 TFLOPS 提升 2.43×**（S4096 D64；其余档位 2.35–2.94×）
-3. **同栈 FA2 同形状 79.09 TFLOPS**（S4096 D64）——fa4/FA2 ≈ 0.17–0.37（优化前 0.07–0.18）
-4. **FA3 HCFLASH ≈ 145 TFLOPS**、**FA2 ≈ 102 TFLOPS**（d=128 峰值）——现实上限参照
-5. **正确性**：47/47 PASS（fp16 ≤1e-3 / bf16 ≤6e-3 / LSE ≤1e-6 / combine O 3.6e-7）
+3. **同形状 FA2 79.09 TFLOPS**（S4096 D64）——fa4/FA2 ≈ 0.17–0.37（优化前 0.07–0.18）；
+   现实上限参照：FA2 ~102 TFLOPS（d=128 峰值）、HCFLASH ~145 TFLOPS
+4. **正确性**：47/47 PASS（fp16 ≤1e-3 / bf16 ≤6e-3 / LSE ≤1e-6 / combine O 3.6e-7）
 
-更多图表：[前向速度 vs 序列长度](mars/reports/charts/attn_forward_vs_seqlen.svg) ·
-[FA3 版本对比](mars/reports/charts/fa3_versions_comparison.svg)。
+同栈跨实现参照图（FA2/FA3/SDPA/triton/tilelang，供生态对照）：
+[跨实现峰值对比](mars/reports/charts/attn_peak_comparison.svg) ·
+[前向速度 vs 序列长度](mars/reports/charts/attn_forward_vs_seqlen.svg)。
 数据：[mars/reports/FA4_PERFORMANCE.md](mars/reports/FA4_PERFORMANCE.md)。
 
 ## 4. 提示词
