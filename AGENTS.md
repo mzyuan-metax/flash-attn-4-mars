@@ -1,0 +1,128 @@
+# AGENTS.md — flash-attn-4-mars
+
+> 面向 AI agent 与开发者：本仓库是什么、如何构建验证、真卡数据与已知限制。
+> 约束/过程细节都在本文件；README 只放入口与摘要。
+
+## 1. 仓库概述
+
+- **项目**：`flash_attn_4_mars` —— FlashAttention-4 公共 API 在 Mars GPU 上的**独立 kernel 实现**。
+- **版本线**：`0.1.0`（首次发布）。
+- **Mars 版本**：`flash-attn-40.1.0-hpcc3.10.2.6`（版本标识由 tag/Release 承载；README 不含 SDK 版本）。
+- **定位**：真实 kernel，经内置 codegen（CuTeDSL 风格 DSL → C++ → `htcc`）编译；
+  使用 SDK `hctlass`/`cute`（htcore 16×16×16 MMA）。**不路由到 flash_attn/FA2，不调用厂商注意力库。**
+- **目标栈**：Mars HTHPCC（hpcc）；GPU 架构 htcore1000/htcore1500（64-lane warp、原生 16×16×16 MMA）。
+- **形态**：纯 Python 包 + 运行时 `htcc` 编译（无预编译扩展）；`py3-none-any` wheel。
+- **依赖**：torch（Mars 构建，2.13）；HTHPCC SDK（`htcc` + `cute`/`hctlass` 头 + 运行时库）。
+
+## 2. 架构
+
+```
+flash_attn_4_mars/
+  __init__.py        # 公共 API re-export
+  interface.py       # flash_attn_func / varlen / qkvpacked；门禁；window 解析
+  fa4_codegen.py     # C++ emitter（tiled MMA、P→A 寄存器重解释、KV 环、masking）
+  fa4_kernel.py      # kernel spec/编译缓存/launch handle（ctypes）
+  combine.py         # flash_attn_combine（纯 torch，上游语义）
+  scheduler.py       # get_scheduler_metadata（文档化 stub）
+  _bridge.py         # 绑定内置 DSL 层
+  _dsl/              # vendored：backend trait / DType / htcc 编译+launch runtime
+```
+
+执行模型（FA2 级；Mars 无 wgmma/TMA/mbarrier/cluster/cp.async）：
+- **P→A 寄存器重解释**（QK 的 C-fragment 直接作 PV 的 A-fragment，无 P smem 往返）
+- **Q fragment 寄存器常驻**
+- **128-bit KV 装载**（`__builtin_htc_ldg_b128`，行守卫）；V 转置存 smem `[D, N]`
+- **D≤64 两级 KV 环 + 寄存器预取**；D=128 自动降为 1 级（smem 预算）
+- **causal 块跳过**；64-lane quad 行统计归约（xor 48/32/16）
+
+## 3. 目录结构
+
+```
+flash_attn_4_mars/     # Python 包（见 §2）
+mars/
+  PROMPT.md            # 完整提示词（环境检测→源码→编译→安装→Demo）
+  DEPS.md              # 依赖清单（精确版本，单一事实源）
+  reports/             # FA4_API_COVERAGE.md / FA4_PERFORMANCE.md / charts/*.svg
+  tests/               # test_fa4_mars.py（真卡门禁）/ bench_fa4_mars.py（TFLOPS）
+  scripts/install_deps.sh
+setup.py               # 纯 Python wheel（版本线可 env 覆盖）
+README.md / LICENSE / AGENTS.md
+```
+
+## 4. 构建与运行
+
+### 4.1 前置
+
+- HTHPCC SDK：`/opt/hpcc`（`htcc`、`hctlass`/`cute` 头在 `/opt/hpcc/include`、运行时库）
+- Mars 版 torch（建议隔离 venv）
+- 无 GPU 的本地机械可运行 `test_gates` 类纯逻辑检查；真卡验证与基准在 Mars GPU 上跑
+
+### 4.2 打包
+
+```bash
+python -m pip wheel . --no-index --no-deps --no-build-isolation -w dist/
+# 版本线：默认 0.1.0+mars3.10.2.6torch2.13
+# 可覆盖：FA4_WHEEL_VERSION 整体，或 MARS_HPCC_VERSION / FA4_TORCH_VERSION 分量
+```
+
+### 4.3 真卡运行环境
+
+```bash
+source /etc/profile.d/hpcc.sh
+export LD_LIBRARY_PATH=/opt/hpcc/ompi/lib:/opt/hpcc/lib64:/opt/hpcc/lib:$LD_LIBRARY_PATH
+export CUDA_VISIBLE_DEVICES=<free>   # 先 ht-smi 确认空闲卡
+python mars/tests/test_fa4_mars.py --smoke
+python mars/tests/test_fa4_mars.py
+python mars/tests/bench_fa4_mars.py
+```
+
+Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在 `FA4_MARS_CACHE`
+（默认 `~/fa4-mars/cache`），后续调用复用 `.so`。
+
+## 5. 已知问题与规避（bring-up 实证）
+
+1. **Q 装载必须按 M-tile 偏移**：`fa4_gmem_load(q_base + m_row0*q_rs, ...)`——
+   缺 `m_row0*q_rs` 时每个 M-tile 重复计算 tile 0（row 0–63 对、row 64+ 全错）。
+   诊断：按行对比 `o[0,row]` vs 参考，查「o64 是否等于 ref0」。
+2. **stages=1 分支掩码变量**：`else`（单级）分支须用 `win_off`（causal `gc > gr + win_off`；
+   local `gr + win_off ± win_*`），曾用未声明的 `off` 导致编译错/掩码错。
+3. **`__builtin_htc_byte_perm` 在本工具链不可靠**：确定性输入下输出与字节选择语义不符
+   → 禁止使用；V 转置用标量 16-bit smem 存储（bank conflict 为优化目标）。
+4. **softcap 双重 scale 陷阱**：FA4 语义 = 先 `x = raw·scale`，再 `s' = cap·tanh(x/cap)`
+   （自然空间），log2 空间换算只乘 log2(e)。
+5. **`__builtin_htc_ldg_b128` 首参为 `void*`（非 const）**：const 源指针需去 const。
+6. **测试参考布局**：varlen 参考传 `q[lo:lo+L][None]`（[1,L,H,D]）；LSE 参考 `lb[0]` 为 [H,L]。
+7. **Mars torch 的 einsum 会重排输出轴**：`einsum("nsbh,nsbhd->bshd", ...)` 返回错序
+   → combine 改用显式广播求和 `(wn.unsqueeze(-1)*op).sum(0)`。
+8. **GPU 纪律**：测试前 `ht-smi` 确认空闲卡；测试后确认无残留进程；不抢卡、不 `pkill -f`。
+
+## 6. 验证状态（真卡 2026-12-23）
+
+- `mars/tests/test_fa4_mars.py`：**47/47 PASS** —— fp16/bf16 × D64/D128 × causal/非 causal ×
+  S 尾块（100/192）× LSE × sliding window × softcap（15/30/50）× GQA × 交叉注意力 ×
+  qkvpacked × varlen（含 LSE/GQA/softcap）× combine（3 splits）× 7 项门禁 + deterministic。
+  精度：fp16 max\|diff\| ≤1e-3、bf16 ≤6e-3、LSE ≤1e-6、combine O 3.6e-7 / LSE 4.8e-7。
+- `mars/tests/bench_fa4_mars.py`：最佳 **7.79 TFLOPS**（B1 H8 S2048 D64 dense fp16；
+  同次 FA2 56.3）。逐项数据见 `mars/reports/FA4_PERFORMANCE.md`。
+- 测试覆盖清单：`mars/reports/FA4_API_COVERAGE.md`。
+
+## 7. 已知限制 / 能力边界
+
+1. **性能上限为 FA2 级**（Mars 无 wgmma 异步流水 / TMA / mbarrier / warp-specialization /
+   cluster）。当前实测 7.79 TFLOPS 是正确性优先 + 基础优化阶段；FA2 级 ~102 TFLOPS
+   （d=128）是现实上限参照，**非当前实测**。P2 目标：V 转置优化（bank conflict）、
+   更深流水、warp specialization 等价物。
+2. **fp8 无内核**（htcore1000/1500 gated）；输入 dtype 仅 fp16/bf16（fp32 无 MMA atom）。
+3. **head_dim / tile 须 16 的倍数**（MMA atom 粒度）；attention `tile_m == 16*num_warps`；
+   head_dim 验证 64/128（任意 16 的倍数由 geometry 门禁允许）。
+4. **varlen / softcap / local window / LSE / causal 块跳过已实现**；paged_kv、dropout、
+   pack_gqa、split_kv、backward 未实现（门禁拒绝并附原因）。
+5. **smem ≤ 64KB**（Q + stages·(K+Vᵀ)；P 在寄存器）；D=128 自动降 1-stage。
+6. 共享机器性能测量有 run-to-run 波动（单次运行口径；正式调优对比须固定时钟 + 多轮中位数）。
+
+## 8. 相关技能
+
+- `mars-hpcc-github`：发布规范（README/AGENTS/commit/审计）。
+- `mars-hpcc-gpu-specs`：Mars GPU 规格与 MMA 能力矩阵。
+- `mars-hpcc-flash-attn-3` / `mars-hpcc-flash-attention`：FA3/FA2 Mars 栈。
+- `mars-hpcc-dev-cpp`：Mars C++ 编程（htcc、hctlass、cute）。
