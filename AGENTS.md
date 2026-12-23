@@ -102,16 +102,18 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
   S 尾块（100/192）× LSE × sliding window × softcap（15/30/50）× GQA × 交叉注意力 ×
   qkvpacked × varlen（含 LSE/GQA/softcap）× combine（3 splits）× 7 项门禁 + deterministic。
   精度：fp16 max\|diff\| ≤1e-3、bf16 ≤6e-3、LSE ≤1e-6、combine O 3.6e-7 / LSE 4.8e-7。
-- `mars/tests/bench_fa4_mars.py`：最佳 **7.79 TFLOPS**（B1 H8 S2048 D64 dense fp16；
-  同次 FA2 56.3）。逐项数据见 `mars/reports/FA4_PERFORMANCE.md`。
+- `mars/tests/bench_fa4_mars.py`：最佳 **21.16 TFLOPS**（B1 H8 S4096 D64 dense fp16）/
+  **20.31**（S4096 D128）；同次 FA2 79.09 / 72.22。较 v1 基线 8.71 提升 **2.43×**。
+  逐项数据见 `mars/reports/FA4_PERFORMANCE.md`。
 - 测试覆盖清单：`mars/reports/FA4_API_COVERAGE.md`。
 
 ## 7. 已知限制 / 能力边界
 
 1. **性能上限为 FA2 级**（Mars 无 wgmma 异步流水 / TMA / mbarrier / warp-specialization /
-   cluster）。当前实测 7.79 TFLOPS 是正确性优先 + 基础优化阶段；FA2 级 ~102 TFLOPS
-   （d=128）是现实上限参照，**非当前实测**。P2 目标：V 转置优化（bank conflict）、
-   更深流水、warp specialization 等价物。
+   cluster）。当前实测 **21.16 TFLOPS**（S4096 D64 dense，为 MMA 峰值 8.9%）；同栈
+   FA2 ~102 TFLOPS（d=128 峰值）是现实上限参照。已做优化：smem swizzle（+90%）、
+   LDS 软件预取（+28%）、D=128 BN=32 + 2-stage。剩余方向：V 转置向量化（byte_perm
+   在本工具链不可用）、更深流水、warp specialization 等价物。
 2. **fp8 无内核**（htcore1000/1500 gated）；输入 dtype 仅 fp16/bf16（fp32 无 MMA atom）。
 3. **head_dim / tile 须 16 的倍数**（MMA atom 粒度）；attention `tile_m == 16*num_warps`；
    head_dim 验证 64/128（任意 16 的倍数由 geometry 门禁允许）。

@@ -53,10 +53,10 @@ num_splits>1（split-KV）、fp8、backward（前向包）、`get_scheduler_meta
 
 ![attn_peak_comparison](mars/reports/charts/attn_peak_comparison.svg)
 
-1. **本包最佳 7.79 TFLOPS**（B1 H8 S2048 D64 dense fp16）——正确性优先 v1 + 基础优化
-2. **同栈 FA2 ≈ 102 TFLOPS（d=128）/ 56 TFLOPS（d=64）**，FA3 HCFLASH ≈ 145 TFLOPS——现实上限参照
-3. **差距来源**：V 转置 smem 标量写、无异步 copy/warp specialization、流水深度不足
-4. **P2 优化目标**：FA2 级 30–50% 峰值区间（非当前实测）
+1. **本包最佳 21.16 TFLOPS**（S4096 D64 dense fp16）/ 20.31（S4096 D128）——smem swizzle + LDS 预取 + D128 BN32/2-stage 优化后
+2. **较 v1 基线 8.71 TFLOPS 提升 2.43×**（S4096 D64；其余档位 2.35–2.94×）
+3. **同栈 FA2 同形状 79.09 TFLOPS**（S4096 D64）——fa4/FA2 ≈ 0.17–0.37（优化前 0.07–0.18）
+4. **FA3 HCFLASH ≈ 145 TFLOPS**、**FA2 ≈ 102 TFLOPS**（d=128 峰值）——现实上限参照
 5. **正确性**：47/47 PASS（fp16 ≤1e-3 / bf16 ≤6e-3 / LSE ≤1e-6 / combine O 3.6e-7）
 
 更多图表：[前向速度 vs 序列长度](mars/reports/charts/attn_forward_vs_seqlen.svg) ·

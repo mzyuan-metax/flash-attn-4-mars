@@ -19,28 +19,65 @@
 
 本包（fa4）为**独立 kernel 实现**（hctlass/cute + htcc），不路由 FA2/厂商库。
 
-## 1. fa4 实测（真机 2026-12-23）
+## 1. fa4 实测（真机 2026-12-23，优化后）
 
-测量环境：Mars GPU（ht-smi 确认空闲卡）、SDK 3.10.2.6 工具链、
-Mars 版 torch 2.13。tile 配置：BM=64/BN=64/4 warps，
-stages 自动（D=64 → 2-stage；D=128 → 1-stage）。
+测量环境：Mars GPU（ht-smi 确认空闲卡）、SDK 3.10.2.6 工具链、Mars 版 torch 2.13。
+tile 配置：BM=64 / BN=64（D=64）/ BN=32（D≥128，2-stage）/ 4 warps，stages 自动。
 
-| shape | fp16 fa4 | fp16 FA2-Mars | fa4/FA2 | 备注 |
+**优化前后对照**（B1 H8，fp16，TFLOPS）：
+
+| shape | 优化前 (v1) | 优化后 | 提升 | 同次 FA2 |
 |---|---|---|---|---|
-| B1 H8 S1024 D64 非causal | **5.23** | 29.92 | 0.17 | |
-| B1 H8 S2048 D64 非causal | **7.79** | 56.32 | 0.14 | 本包最佳 |
-| B1 H8 S1024 D64 causal | **3.22** | 17.19 | 0.19 | 块跳过生效 |
-| B1 H8 S2048 D64 causal | **5.52** | 42.02 | 0.13 | |
-| B1 H8 S1024 D128 非causal | **5.04** | 42.48 | 0.12 | |
-| B1 H8 S2048 D128 非causal | **7.08** | 62.14 | 0.11 | |
-| B1 H8 S1024 D128 causal | **3.20** | 26.37 | 0.12 | |
-| B1 H8 S2048 D128 causal | **5.15** | 59.11 | 0.09 | |
+| S4096 D64 dense | 8.71 | **21.16** | 2.43× | 79.09 |
+| S4096 D64 causal | 6.00 | **15.36** | 2.56× | 66.58 |
+| S4096 D128 dense | 8.07 | **20.31** | 2.52× | 72.22 |
+| S4096 D128 causal | 5.75 | **14.78** | 2.57× | 55.99 |
+| S2048 D64 dense | 5.88 | **15.94** | 2.71× | 56.29 |
+| S1024 D64 dense | 3.47 | **10.20** | 2.94× | 27.66 |
+| S2048 D128 dense | 6.03 | **14.16** | 2.35× | 51.47 |
+| S1024 D128 dense | 3.42 | **8.73** | 2.55× | 40.10 |
 
-> 口径说明：`bench_fa4_mars.py --quick` 单次运行（warmup 3 + 10 次中位），共享机器；
-> FA2 列为同次运行中 `flash_attn` 的实测值。fa4/FA2 ≈ 0.09–0.19 —— **fa4 当前为
-> 正确性优先 + 基础优化（P→A 寄存器重解释、Q 常驻寄存器、128-bit 装载、2-stage 环）
-> 的 v1 变体，吞吐仍远低于 FA2 成熟 kernel（差距来自 V 转置 smem 标量写、无异步
-> copy/warp specialization、单级/两级流水深度不足）。诚实记录，不夸大。
+**完整网格**（优化后，fp16）：
+
+| shape | fa4 TFLOPS | FA2 TFLOPS | fa4/FA2 |
+|---|---|---|---|
+| B1 H8 S1024 D64 dense | 10.20 | 27.66 | 0.37 |
+| B1 H8 S1024 D64 causal | 4.77 | 17.39 | 0.27 |
+| B1 H8 S2048 D64 dense | 15.94 | 56.29 | 0.28 |
+| B1 H8 S2048 D64 causal | 10.80 | 42.31 | 0.26 |
+| B1 H8 S4096 D64 dense | **21.16** | 79.09 | 0.27 |
+| B1 H8 S4096 D64 causal | 15.36 | 66.58 | 0.23 |
+| B1 H8 S1024 D128 dense | 8.73 | 40.10 | 0.22 |
+| B1 H8 S1024 D128 causal | 6.28 | 26.46 | 0.24 |
+| B1 H8 S2048 D128 dense | 14.16 | 51.47 | 0.28 |
+| B1 H8 S2048 D128 causal | 9.91 | 58.90 | 0.17 |
+| B1 H8 S4096 D128 dense | **20.31** | 72.22 | 0.28 |
+| B1 H8 S4096 D128 causal | 14.78 | 55.99 | 0.26 |
+
+> 口径：`bench_fa4_mars.py`（warmup 3 + 10 次中位），共享机器单次运行；FA2 列为同次
+> 运行中 `flash_attn` 的实测值。fa4/FA2 ≈ **0.17–0.37**（优化前 0.07–0.18）。
+> 最佳 **21.16 TFLOPS**（S4096 D64 dense）——为 MMA 峰值 239 的 **8.9%**，
+> 为同栈 FA2（79 TFLOPS 同形状）的 **0.27×**。
+
+**本轮优化（按收益排序，均真卡 A/B + 全矩阵回归通过）**：
+
+1. **smem swizzle 布局**（`Swizzle<3,3,3>` 组合到 Q/K/Vᵀ 布局 + 对应存储地址
+   `off ^ ((off & 0x1C0) >> 3)`；与 cute `Swizzle<3,3,3>` 逐元素 0 mismatch 验证）：
+   **8.71 → 16.54 TFLOPS（+90%）**——消融显示 `no both smem-copy` 从 7.82 到 17.37，
+   根因是 row-major smem 的 LDS bank conflict。
+2. **LDS 软件预取**（QK/PV 的 gemm 循环提前一拍发射下一个 smem→reg copy，双路径都改）：
+   **16.54 → 21.13 TFLOPS（+28%）**。
+3. **D=128 默认 BN=32 + 2-stage 环**（BN=64 时 64KB smem 预算放不下 2-stage，
+   自动降 1-stage；BN=32 使 2-stage 可行）：D=128 从 16.58（BN=64/1-stage 同形状）
+   提升到 **20.31 TFLOPS**（S4096）。
+
+**剩余开销（诚实记录，roadmap）**：
+- 无隐藏维异步 copy（cp.async 硬件缺失）；V 转置仍用标量 16-bit smem 存储
+  （`__builtin_htc_byte_perm` 不可用）。
+- `__syncthreads` 每 KV 块 1 次；无 warp specialization（硬件限制）。
+- 操作数复用/寄存器压力：`gemm` 目前只到峰值 ~9%（FA2 为 ~33%）。
+- 同栈 FA2（102 TFLOPS d=128 峰值）是现实上限参照；FA3 HCFLASH 145 TFLOPS 为
+  厂商深度优化内核（非本包路径）。
 
 ## 2. 正确性（vs fp32 参考，`test_fa4_mars.py`）
 
