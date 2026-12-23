@@ -89,10 +89,17 @@ def _gate(name: str, value) -> None:
             f"({_UNSUPPORTED[name]})")
 
 
-def _tile_overrides() -> Tuple[int, int, int, Optional[int]]:
+def _tile_overrides(head_dim: int = 64) -> Tuple[int, int, int, Optional[int]]:
+    """Tile config; env overrides (FA4_TILE_M/N, FA4_NUM_WARPS, FA4_STAGES).
+
+    Defaults: BM=64/BN=64/4 warps. For head_dim >= 128 a 2-stage KV ring does
+    not fit the 64 KB smem budget at BN=64, so the default drops to BN=32
+    (2-stage ring, measured faster than BN=64/1-stage on d=128).
+    """
     import os
     tile_m = int(os.environ.get("FA4_TILE_M", "64"))
-    tile_n = int(os.environ.get("FA4_TILE_N", "64"))
+    default_n = 32 if head_dim >= 128 else 64
+    tile_n = int(os.environ.get("FA4_TILE_N", str(default_n)))
     num_warps = int(os.environ.get("FA4_NUM_WARPS", "4"))
     stages = os.environ.get("FA4_STAGES")
     return tile_m, tile_n, num_warps, (int(stages) if stages else None)
@@ -192,7 +199,7 @@ def _get_kernel(dtype: str, head_dim: int, is_causal: bool, is_local: bool,
     key = (dtype, head_dim, is_causal, is_local, softcap, lse)
     kern = _KERNEL_CACHE.get(key)
     if kern is None:
-        tile_m, tile_n, num_warps, stages = _tile_overrides()
+        tile_m, tile_n, num_warps, stages = _tile_overrides(head_dim)
         spec = Fa4Forward(get_fa4_backend(), dtype=dtype, head_dim=head_dim,
                           tile_m=tile_m, tile_n=tile_n, num_warps=num_warps,
                           is_causal=is_causal, is_local=is_local,
