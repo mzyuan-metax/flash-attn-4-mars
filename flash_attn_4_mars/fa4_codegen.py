@@ -131,6 +131,14 @@ __device__ __forceinline__ float fa4_quad_sum(float x) {
   return ((x + x1) + x2) + x3;
 }
 
+// Swizzle<3,3,3>: XOR bits 3..5 with bits 6..8 (cute apply(): offset ^
+// shiftr(offset & yyy_msk, 3) with yyy_msk = 0b111 << 6). Used on the smem
+// layouts (Q/K row-major [ROWS,HD], VT [HD,BN]) and their stores to cut LDS
+// bank conflicts (period 512 elements; atom tiling is a multiple of that).
+__device__ __forceinline__ int fa4_swz(int off) {
+  return off ^ ((off & 0x1C0) >> 3);
+}
+
 // ---- vectorized gmem -> register-buffer loads (128-bit, row-guarded) ----
 // Tile [ROWS, HD] row-major at gmem (row stride gss). Invalid rows (>=
 // n_valid) load as zero. NCHUNK = ROWS*(HD/8)/NTHR chunks per thread.
@@ -166,7 +174,7 @@ __device__ __forceinline__ void fa4_sts_rm(Element *__restrict__ smem,
     const int chunk = tidx + c * NTHR;
     const int r = chunk / CPR;
     const int d0 = (chunk % CPR) * 8;
-    *(fa4_vec4_t *)(smem + r * HD + d0) = buf[c];
+    *(fa4_vec4_t *)(smem + fa4_swz(r * HD + d0)) = buf[c];
   }
 }
 
@@ -185,7 +193,7 @@ __device__ __forceinline__ void fa4_sts_vt(Element *__restrict__ smem,
     const int d0 = (chunk % CPR) * 8;
     const Element *e = (const Element *)&buf[c];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) smem[(d0 + j) * bnp + n] = e[j];
+    for (int j = 0; j < 8; ++j) smem[fa4_swz((d0 + j) * bnp + n)] = e[j];
   }
 }
 """
@@ -212,14 +220,17 @@ struct Fa4FwdTraits {
                             Layout<Shape<_1, _1, _1>>>;
   using SmemCopyAtom = __SMEM_COPY__;
   using SmemLayoutQ = decltype(tile_to_shape(
-      Layout<Shape<_16, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>{},
+      composition(Swizzle<3, 3, 3>{},
+          Layout<Shape<_16, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>{}),
       Shape<Int<kBlockM>, Int<kHeadDim>>{}));
   using SmemLayoutK = decltype(tile_to_shape(
-      Layout<Shape<_16, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>{},
+      composition(Swizzle<3, 3, 3>{},
+          Layout<Shape<_16, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>{}),
       Shape<Int<kBlockN>, Int<kHeadDim>>{}));
   // V stored transposed [D, N] row-major => PV B operand is ColumnMajor [N, D]
   using SmemLayoutVT = decltype(tile_to_shape(
-      Layout<Shape<_16, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>{},
+      composition(Swizzle<3, 3, 3>{},
+          Layout<Shape<_16, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>{}),
       Shape<Int<kHeadDim>, Int<kBlockN>>{}));
 };
 
