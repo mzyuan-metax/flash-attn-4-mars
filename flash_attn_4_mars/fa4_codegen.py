@@ -431,7 +431,12 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
       for (int i = 0; i < size(acc_S); ++i) acc_S(i) = 0.0f;
       CUTE_UNROLL
       for (int k = 0; k < size<2>(tSrK); ++k) {
-        cute::copy(smem_tiled_copy_K, tSsK_s(_, _, k), tSrK_view(_, _, k));
+        if (k == 0) {
+          cute::copy(smem_tiled_copy_K, tSsK_s(_, _, 0), tSrK_view(_, _, 0));
+        }
+        if (k + 1 < size<2>(tSrK)) {
+          cute::copy(smem_tiled_copy_K, tSsK_s(_, _, k + 1), tSrK_view(_, _, k + 1));
+        }
         cute::gemm(tiled_mma, tSrQ(_, _, k), tSrK_view(_, _, k), acc_S);
       }
 
@@ -523,7 +528,12 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
       // ---- O += P V (V streamed from stage smem) ----
       CUTE_UNROLL
       for (int k = 0; k < size<2>(tOrV); ++k) {
-        cute::copy(smem_tiled_copy_V, tSsV_s(_, _, k), tOrV_view(_, _, k));
+        if (k == 0) {
+          cute::copy(smem_tiled_copy_V, tSsV_s(_, _, 0), tOrV_view(_, _, 0));
+        }
+        if (k + 1 < size<2>(tOrV)) {
+          cute::copy(smem_tiled_copy_V, tSsV_s(_, _, k + 1), tOrV_view(_, _, k + 1));
+        }
         cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
       }
 
@@ -568,7 +578,12 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
       for (int i = 0; i < size(acc_S); ++i) acc_S(i) = 0.0f;
       CUTE_UNROLL
       for (int k = 0; k < size<2>(tSrK); ++k) {
-        cute::copy(smem_tiled_copy_K, tSsK(_, _, k), tSrK_view(_, _, k));
+        if (k == 0) {
+          cute::copy(smem_tiled_copy_K, tSsK(_, _, 0), tSrK_view(_, _, 0));
+        }
+        if (k + 1 < size<2>(tSrK)) {
+          cute::copy(smem_tiled_copy_K, tSsK(_, _, k + 1), tSrK_view(_, _, k + 1));
+        }
         cute::gemm(tiled_mma, tSrQ(_, _, k), tSrK_view(_, _, k), acc_S);
       }
 
@@ -664,7 +679,12 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
 
       CUTE_UNROLL
       for (int k = 0; k < size<2>(tOrV); ++k) {
-        cute::copy(smem_tiled_copy_V, tSsV(_, _, k), tOrV_view(_, _, k));
+        if (k == 0) {
+          cute::copy(smem_tiled_copy_V, tSsV(_, _, 0), tOrV_view(_, _, 0));
+        }
+        if (k + 1 < size<2>(tOrV)) {
+          cute::copy(smem_tiled_copy_V, tSsV(_, _, k + 1), tOrV_view(_, _, k + 1));
+        }
         cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
       }
 
