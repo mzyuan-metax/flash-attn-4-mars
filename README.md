@@ -1,5 +1,7 @@
 # flash-attn-4-mars
 
+[中文版](README_CN.md)
+
 ## 1. Overview
 
 `flash_attn_4_mars` is an independent FlashAttention-4 public API implementation with real kernels on Mars GPU. Kernels are produced at runtime by a bundled codegen pipeline (CuTeDSL-style DSL → C++ → `htcc` compiler) using the SDK's `hctlass`/`cute` headers and native htcore 16×16×16 MMA instructions. It is not routed to FlashAttention-2 and does not call vendor attention libraries.

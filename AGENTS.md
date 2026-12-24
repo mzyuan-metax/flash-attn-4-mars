@@ -131,3 +131,13 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
 - `mars-hpcc-gpu-specs`：Mars GPU 规格与 MMA 能力矩阵。
 - `mars-hpcc-flash-attn-3` / `mars-hpcc-flash-attention`：FA3/FA2 Mars 栈。
 - `mars-hpcc-dev-cpp`：Mars C++ 编程（htcc、hctlass、cute）。
+
+### 审计与 runner 复现记录（AGENTS.md 承载，不写入 README）
+
+| 日期 | 场景 | 结论 | 说明与处理 |
+|---|---|---|---|
+| 2026-12-24 | 推送前全树审计（`audit.sh` 含 README_CN.md） | PASS | 禁串/CI/运维/X 型号/README GPU 与 SDK 版本号检查均通过 |
+| 2026-12-24 | 中英双版 README 整理 | 完成 | `README.md`（英文默认，`## 1.` 上方 `[中文版](README_CN.md)`）+ `README_CN.md`（顶部 `[English](README.md)`），两版十节同口径 |
+
+- **Runner 真机复现记录（2026-12-24，Mars GPU）**：从仓库根目录运行 `python mars/tests/test_fa4_mars.py`（`FA4_MARS_CACHE` 指向缓存目录），
+  rc=0，`47/47 PASS`；`_REPO` 三层 `dirname` 解析至仓库根正确。
