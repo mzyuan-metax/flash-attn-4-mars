@@ -6,8 +6,8 @@
 ## 1. 仓库概述
 
 - **项目**：`flash_attn_4_mars` —— FlashAttention-4 公共 API 在 Mars GPU 上的**独立 kernel 实现**。
-- **版本线**：`0.1.0`（首次发布）。
-- **Mars 版本**：`flash-attn-40.1.0-hpcc3.10.2.6`（版本标识由 tag/Release 承载；README 不含 SDK 版本）。
+- **版本线**：`0.2.0`（当前主线，tag `v0.2.0`）；`0.1.0`（首次发布，tag `v0.1.0`）。
+- **Mars 版本**：`flash-attn-40.2.0-hpcc3.10.2.6`（版本标识由 tag/Release 承载；README 不含 SDK 版本）。
 - **定位**：真实 kernel，经内置 codegen（CuTeDSL 风格 DSL → C++ → `htcc`）编译；
   使用 SDK `hctlass`/`cute`（htcore 16×16×16 MMA）。**不路由到 flash_attn/FA2，不调用厂商注意力库。**
 - **目标栈**：Mars HTHPCC（hpcc）；GPU 架构 htcore1000/htcore1500（64-lane warp、原生 16×16×16 MMA）。
@@ -32,7 +32,7 @@ flash_attn_4_mars/
 - **P→A 寄存器重解释**（QK 的 C-fragment 直接作 PV 的 A-fragment，无 P smem 往返）
 - **Q fragment 寄存器常驻**
 - **128-bit KV 装载**（`__builtin_htc_ldg_b128`，行守卫）；V 转置存 smem `[D, N]`
-- **D≤64 两级 KV 环 + 寄存器预取**；D=128 自动降为 1 级（smem 预算）
+- **D≤64 两级 KV 环 + 寄存器预取**；D=128 用 BN=32 + 2 级 KV 环（默认调优档，env `FA4_BN`/`FA4_STAGES` 可覆盖）
 - **causal 块跳过**；64-lane quad 行统计归约（xor 48/32/16）
 
 ## 3. 目录结构
@@ -44,6 +44,7 @@ mars/
   DEPS.md              # 依赖清单（精确版本，单一事实源）
   reports/             # FA4_API_COVERAGE.md / FA4_PERFORMANCE.md / charts/*.svg
   tests/               # test_fa4_mars.py（真卡门禁）/ bench_fa4_mars.py（TFLOPS）
+  benchmarks/         # bench_fa4_family.py（FA4 家族对比网格脚本）+ *.jsonl 原始数据
   scripts/install_deps.sh
 setup.py               # 纯 Python wheel（版本线可 env 覆盖）
 README.md / LICENSE / AGENTS.md
@@ -61,7 +62,7 @@ README.md / LICENSE / AGENTS.md
 
 ```bash
 python -m pip wheel . --no-index --no-deps --no-build-isolation -w dist/
-# 版本线：默认 0.1.0+mars3.10.2.6torch2.13
+# 版本线：默认 0.2.0+mars3.10.2.6torch2.13
 # 可覆盖：FA4_WHEEL_VERSION 整体，或 MARS_HPCC_VERSION / FA4_TORCH_VERSION 分量
 ```
 
@@ -74,6 +75,7 @@ export CUDA_VISIBLE_DEVICES=<free>   # 先 ht-smi 确认空闲卡
 python mars/tests/test_fa4_mars.py --smoke
 python mars/tests/test_fa4_mars.py
 python mars/tests/bench_fa4_mars.py
+python mars/benchmarks/bench_fa4_family.py --impl fa4_mars --max-s 8192 --out fa4.jsonl
 ```
 
 Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在 `FA4_MARS_CACHE`
@@ -106,6 +108,7 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
   **20.31**（S4096 D128）；同次 FA2 79.09 / 72.22。较 v1 基线 8.71 提升 **2.43×**。
   逐项数据见 `mars/reports/FA4_PERFORMANCE.md`。
 - 测试覆盖清单：`mars/reports/FA4_API_COVERAGE.md`。
+- 新增 FA4 家族对比报告：`mars/reports/FA4_FAMILY_COMPARISON.md`（本仓 vs FA4 API 基线原型 + 厂商原生 FA2/FA3 参照；20 形状点 S512–8192，峰值 22.0 TFLOPS，较原型均值 2.17×），对应图表 `mars/reports/charts/fa4_family_*.{svg,png}` 与脚本 `mars/benchmarks/bench_fa4_family.py`。
 
 ## 7. 已知限制 / 能力边界
 
@@ -119,7 +122,7 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
    head_dim 验证 64/128（任意 16 的倍数由 geometry 门禁允许）。
 4. **varlen / softcap / local window / LSE / causal 块跳过已实现**；paged_kv、dropout、
    pack_gqa、split_kv、backward 未实现（门禁拒绝并附原因）。
-5. **smem ≤ 64KB**（Q + stages·(K+Vᵀ)；P 在寄存器）；D=128 自动降 1-stage。
+5. **smem ≤ 64KB**（Q + stages·(K+Vᵀ)；P 在寄存器）；D=128 默认 BN=32 使 2-stage 放得下（BN=64 时 2-stage 超 smem 预算）。
 6. 共享机器性能测量有 run-to-run 波动（单次运行口径；正式调优对比须固定时钟 + 多轮中位数）。
 
 ## 8. 相关技能
