@@ -141,3 +141,8 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
 
 - **Runner 真机复现记录（2026-12-24，Mars GPU）**：从仓库根目录运行 `python mars/tests/test_fa4_mars.py`（`FA4_MARS_CACHE` 指向缓存目录），
   rc=0，`47/47 PASS`；`_REPO` 三层 `dirname` 解析至仓库根正确。
+- **一键 runner（2026-12-25 新增，§5A runner 可复现门禁）**：`bash mars/tests/run_all.sh`
+  （GPU1 + flock 排队 + hpcc.sh/htcc PATH + 运行时库路径 + 仓库结构自检 + 测毕 ht-smi 复核；
+  `FA4_SMOKE=1` 冒烟子集、`FA4_BENCH=1` 追加 TFLOPS 基准）；真机终验 **ALL PASS**
+  （fa-venv，47/47 全矩阵）。四态摘要清单：`mars/reports/api-coverage.md`（4/5=80%）+
+  `ops-coverage.md`（11/17=64.7%）——逐项明细以 FA4_API_COVERAGE.md 为准。
