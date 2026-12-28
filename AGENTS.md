@@ -31,8 +31,13 @@ flash_attn_4_mars/
 执行模型（FA2 级；Mars 无 wgmma/TMA/mbarrier/cluster/cp.async）：
 - **P→A 寄存器重解释**（QK 的 C-fragment 直接作 PV 的 A-fragment，无 P smem 往返）
 - **Q fragment 寄存器常驻**
-- **128-bit KV 装载**（`__builtin_htc_ldg_b128`，行守卫）；V 转置存 smem `[D, N]`
-- **D≤64 两级 KV 环 + 寄存器预取**；D=128 用 BN=32 + 2 级 KV 环（默认调优档，env `FA4_BN`/`FA4_STAGES` 可覆盖）
+- **128-bit KV 装载**（`__builtin_htc_ldg_b128`，行守卫）；V 默认行主序存 smem `[N, D]`
+  （向量化 128-bit 存储，与 K 同路径；B-fragment 经 MMA 线程切片显式寻址填充。
+  env `FA4_V_STORE=vt` 回退旧转置 `[D, N]` 标量存储路径）
+- **默认档 BM=128 / BN=64 / 8 warps**（env `FA4_TILE_M`/`FA4_TILE_N`/`FA4_NUM_WARPS`/`FA4_STAGES` 可覆盖）；
+  D≤64 两级 KV 环 + 寄存器预取；D=128 在 BN=64 下 2 级超 64KB smem 预算 → stages 自动降 1
+- **mask 快速路径**（默认开，env `FA4_MASK_FAST=0` 回退）：非尾块跳过 KV-tail 掩码、
+  causal 全未掩码块跳过 causal 掩码（块级 uniform 判断）
 - **causal 块跳过**；64-lane quad 行统计归约（xor 48/32/16）
 
 ## 3. 目录结构
@@ -89,14 +94,22 @@ Kernel 首次调用经 `htcc` 编译（约 10–12 s/配置），结果缓存在
 2. **stages=1 分支掩码变量**：`else`（单级）分支须用 `win_off`（causal `gc > gr + win_off`；
    local `gr + win_off ± win_*`），曾用未声明的 `off` 导致编译错/掩码错。
 3. **`__builtin_htc_byte_perm` 在本工具链不可靠**：确定性输入下输出与字节选择语义不符
-   → 禁止使用；V 转置用标量 16-bit smem 存储（bank conflict 为优化目标）。
-4. **softcap 双重 scale 陷阱**：FA4 语义 = 先 `x = raw·scale`，再 `s' = cap·tanh(x/cap)`
+   → 禁止使用。V 转置向量化因此改走「行主序 `[N, D]` 存储 + B-fragment 显式寻址」
+   路线（默认档，真卡实测优于转置标量存储）；旧转置路径（`FA4_V_STORE=vt`，标量
+   16-bit smem 存储、bank conflict）保留为回退。
+4. **cute B-fragment 的 (N,K) 视图约束**（rm-V 路线实证）：`partition_fragment_B`
+   的 fragment 结构须按转置 `(HD, BN)` 布局类型分区（gemm 值模结构要求，N-tiles>4
+   时对 smem 布局类型敏感）；行主序物理存储经 `thr_mma.partition_B(make_identity_
+   tensor(...))` 取逻辑坐标 (d, nseq) 后显式 swizzle 寻址填 fragment（映射无关，
+   真卡对拍通过）。直接对行主序布局分区/retile 会在 D=128 触发 mma_traits
+   `size(rB)==RegNumB` 静态断言失败。
+5. **softcap 双重 scale 陷阱**：FA4 语义 = 先 `x = raw·scale`，再 `s' = cap·tanh(x/cap)`
    （自然空间），log2 空间换算只乘 log2(e)。
-5. **`__builtin_htc_ldg_b128` 首参为 `void*`（非 const）**：const 源指针需去 const。
-6. **测试参考布局**：varlen 参考传 `q[lo:lo+L][None]`（[1,L,H,D]）；LSE 参考 `lb[0]` 为 [H,L]。
-7. **Mars torch 的 einsum 会重排输出轴**：`einsum("nsbh,nsbhd->bshd", ...)` 返回错序
+6. **`__builtin_htc_ldg_b128` 首参为 `void*`（非 const）**：const 源指针需去 const。
+7. **测试参考布局**：varlen 参考传 `q[lo:lo+L][None]`（[1,L,H,D]）；LSE 参考 `lb[0]` 为 [H,L]。
+8. **Mars torch 的 einsum 会重排输出轴**：`einsum("nsbh,nsbhd->bshd", ...)` 返回错序
    → combine 改用显式广播求和 `(wn.unsqueeze(-1)*op).sum(0)`。
-8. **GPU 纪律**：测试前 `ht-smi` 确认空闲卡；测试后确认无残留进程；不抢卡、不 `pkill -f`。
+9. **GPU 纪律**：测试前 `ht-smi` 确认空闲卡；测试后确认无残留进程；不抢卡、不 `pkill -f`。
 
 ## 6. 验证状态（真卡 2026-12-23）
 
