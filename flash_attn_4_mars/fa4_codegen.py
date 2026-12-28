@@ -109,6 +109,7 @@ _HEADER = """\
 #include <hctlass/fast_math.h>
 #include <hcr/hc_runtime_api.h>
 #include <cmath>
+#include <type_traits>
 
 using namespace cute;
 
@@ -200,7 +201,7 @@ __device__ __forceinline__ void fa4_sts_vt(Element *__restrict__ smem,
 
 _KERNEL = """\
 template <int BM_, int BN_, int HD_, int NW_, bool CAUSAL_, bool LOCAL_,
-          bool SOFTCAP_, bool LSE_, int STAGES_>
+          bool SOFTCAP_, bool LSE_, int STAGES_, bool KVRM_, bool MASKFAST_>
 struct Fa4FwdTraits {
   static constexpr int kBlockM = BM_;
   static constexpr int kBlockN = BN_;
@@ -208,6 +209,12 @@ struct Fa4FwdTraits {
   static constexpr int kNWarps = NW_;
   static constexpr int kNThreads = NW_ * FA4_WARP;
   static constexpr int kStages = STAGES_;
+  // V smem layout: false = transposed [D, N] (scalar stores);
+  // true = row-major [N, D] (vectorized stores, B operand RowMajor).
+  static constexpr bool kVRowMajor = KVRM_;
+  // Skip provably no-op mask loops (KV-tail mask on non-tail blocks;
+  // causal mask on fully-unmasked blocks).
+  static constexpr bool kMaskFast = MASKFAST_;
   // 128-bit chunks per thread for one KV tile (geometry-gated to divide evenly)
   static constexpr int kKVChunks = kBlockN * kHeadDim / 8 / kNThreads;
   static constexpr bool kIs_causal = CAUSAL_;
@@ -227,11 +234,20 @@ struct Fa4FwdTraits {
       composition(Swizzle<3, 3, 3>{},
           Layout<Shape<_16, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>{}),
       Shape<Int<kBlockN>, Int<kHeadDim>>{}));
-  // V stored transposed [D, N] row-major => PV B operand is ColumnMajor [N, D]
+  // V smem layout: physical [D, N] row-major (transposed; scalar 16-bit
+  // staging stores, bank conflicts are the optimization target) or [N, D]
+  // (row-major, KVRM; vectorized 128-bit staging stores like K). The B
+  // *fragment* is always partitioned against the transposed (HD, BN) layout
+  // type below — that partition's register/mode structure is what gemm
+  // requires (validated at all sizes); for row-major storage the fragment is
+  // filled by explicit swizzled addressing instead of the tiled smem copy
+  // (one lane's B values sit kHeadDim apart in [N,D] storage, so the 64-bit
+  // copy atom cannot vectorize there).
   using SmemLayoutVT = decltype(tile_to_shape(
       composition(Swizzle<3, 3, 3>{},
           Layout<Shape<_16, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>{}),
       Shape<Int<kHeadDim>, Int<kBlockN>>{}));
+  using SmemLayoutV = SmemLayoutVT;
 };
 
 template <typename Traits>
@@ -258,6 +274,8 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   constexpr bool kIs_local = Traits::kIs_local;
   constexpr bool kSoftcap = Traits::kSoftcap;
   constexpr bool kLSE = Traits::kLSE;
+  constexpr bool kVRowMajor = Traits::kVRowMajor;
+  constexpr bool kMaskFast = Traits::kMaskFast;
 
   const int tidx = threadIdx.x;
   const int w = tidx / FA4_WARP;
@@ -336,7 +354,7 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
 
   using SmemLayoutQ_t = typename Traits::SmemLayoutQ;
   using SmemLayoutK_t = typename Traits::SmemLayoutK;
-  using SmemLayoutVT_t = typename Traits::SmemLayoutVT;
+  using SmemLayoutVT_t = typename Traits::SmemLayoutV;
 
   typename Traits::TiledMma tiled_mma;
   auto thr_mma = tiled_mma.get_thread_slice(tidx);
@@ -358,11 +376,22 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   Tensor tSsK = smem_thr_copy_K.partition_S(
       make_tensor(make_smem_ptr(smemK), SmemLayoutK_t{}));
   Tensor tSrK_view = smem_thr_copy_K.retile_D(tSrK);
-  auto smem_tiled_copy_V = make_tiled_copy_B(typename Traits::SmemCopyAtom{}, tiled_mma);
+  auto smem_tiled_copy_V = make_tiled_copy_B(typename Traits::SmemCopyAtom{},
+                                             tiled_mma);
   auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx);
   Tensor tSsV = smem_thr_copy_V.partition_S(
       make_tensor(make_smem_ptr(smemVT), SmemLayoutVT_t{}));
   Tensor tOrV_view = smem_thr_copy_V.retile_D(tOrV);
+  // Row-major V: one lane's B values sit kHeadDim elements apart (K dim =
+  // sequence), so the tiled smem copy cannot vectorize. Fill the retiled
+  // fragment (64-bit-atom retile kept: gemm needs its value-mode structure)
+  // with explicit swizzled scalar loads. cB(v,n,k) yields the B operand's
+  // logical coords (d, nseq) for fragment slot (v,n,k) — mapping-agnostic —
+  // and the row-major physical offset is nseq*kHeadDim + d (matching the
+  // fa4_sts_rm store + swizzle; 8-element chunks stay contiguous under
+  // Sw<3,3,3>, so element reads agree with the vector stores).
+  Tensor cB = thr_mma.partition_B(make_identity_tensor(
+      Shape<Int<kHeadDim>, Int<kBlockN>>{}));
 
   // ---- Q: gmem -> register buffer -> smem -> register fragments (hoisted) ----
   {
@@ -403,8 +432,14 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
     fa4_gmem_load<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
         v_base, (int)v_rs, kv0, vbuf0);
     fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemK, kbuf0);
-    fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT, vbuf0,
-                                                                kBlockN);
+    if constexpr (kVRowMajor) {
+      fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                  vbuf0);
+    } else {
+      fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                  vbuf0,
+                                                                  kBlockN);
+    }
     if (n_blocks_eff > 1) {
       const int kv1 = (sk_b - kBlockN < kBlockN) ? (sk_b - kBlockN) : kBlockN;
       fa4_gmem_load<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
@@ -459,6 +494,36 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
 
       // ---- masking: causal / sliding window / KV tail ----
       if constexpr (kIs_causal || kIs_local) {
+        // mask_fast: a causal block whose last column is still <= the first
+        // query row (+ offset) is fully unmasked — skip the mask loop.
+        const bool causal_full = kIs_causal && !kIs_local &&
+            (n_col0 + kBlockN - 1 <= m_row0 + win_off);
+        if (!kMaskFast || !causal_full) {
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int mm = 0; mm < size<1>(acc_S); ++mm) {
+              CUTE_UNROLL
+              for (int v = 0; v < size<0>(acc_S); ++v) {
+                const int gc = n_col0 + 16 * nn + col_base + v;
+                const int gr = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
+              bool keep = true;
+              if constexpr (kIs_causal) {
+                if (gc > gr + win_off) keep = false;
+              }
+              if constexpr (kIs_local) {
+                if (gc < gr + win_off - win_left) keep = false;
+                if (gc > gr + win_off + win_right) keep = false;
+              }
+              if (!keep) acc_S(v, mm, nn) = -INFINITY;
+              }
+            }
+          }
+        }
+      }
+      // mask_fast: the KV-tail mask is only live on the last KV block.
+      const bool need_tail = (n_col0 + kBlockN > sk_b);
+      if (!kMaskFast || need_tail) {
         CUTE_UNROLL
         for (int nn = 0; nn < size<2>(acc_S); ++nn) {
           CUTE_UNROLL
@@ -466,28 +531,8 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
             CUTE_UNROLL
             for (int v = 0; v < size<0>(acc_S); ++v) {
               const int gc = n_col0 + 16 * nn + col_base + v;
-              const int gr = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
-            bool keep = true;
-            if constexpr (kIs_causal) {
-              if (gc > gr + win_off) keep = false;
+              if (gc >= sk_b) acc_S(v, mm, nn) = -INFINITY;
             }
-            if constexpr (kIs_local) {
-              if (gc < gr + win_off - win_left) keep = false;
-              if (gc > gr + win_off + win_right) keep = false;
-            }
-            if (!keep) acc_S(v, mm, nn) = -INFINITY;
-            }
-          }
-        }
-      }
-      CUTE_UNROLL
-      for (int nn = 0; nn < size<2>(acc_S); ++nn) {
-        CUTE_UNROLL
-        for (int mm = 0; mm < size<1>(acc_S); ++mm) {
-          CUTE_UNROLL
-          for (int v = 0; v < size<0>(acc_S); ++v) {
-            const int gc = n_col0 + 16 * nn + col_base + v;
-            if (gc >= sk_b) acc_S(v, mm, nn) = -INFINITY;
           }
         }
       }
@@ -526,15 +571,32 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
       Tensor rP = make_tensor(make_rmem_ptr<Element>(&rP_frag), acc_S.layout());
 
       // ---- O += P V (V streamed from stage smem) ----
-      CUTE_UNROLL
-      for (int k = 0; k < size<2>(tOrV); ++k) {
-        if (k == 0) {
-          cute::copy(smem_tiled_copy_V, tSsV_s(_, _, 0), tOrV_view(_, _, 0));
+      if constexpr (kVRowMajor) {
+        const Element *smemV_s = smemVT + stage * (kBlockN * kHeadDim);
+        CUTE_UNROLL
+        for (int k = 0; k < size<2>(tOrV); ++k) {
+          CUTE_UNROLL
+          for (int n = 0; n < size<1>(tOrV); ++n) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(tOrV); ++v) {
+              auto cd = cB(v, n, k);
+              tOrV_view(v, n, k) =
+                  smemV_s[fa4_swz(get<1>(cd) * kHeadDim + get<0>(cd))];
+            }
+          }
+          cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
         }
-        if (k + 1 < size<2>(tOrV)) {
-          cute::copy(smem_tiled_copy_V, tSsV_s(_, _, k + 1), tOrV_view(_, _, k + 1));
+      } else {
+        CUTE_UNROLL
+        for (int k = 0; k < size<2>(tOrV); ++k) {
+          if (k == 0) {
+            cute::copy(smem_tiled_copy_V, tSsV_s(_, _, 0), tOrV_view(_, _, 0));
+          }
+          if (k + 1 < size<2>(tOrV)) {
+            cute::copy(smem_tiled_copy_V, tSsV_s(_, _, k + 1), tOrV_view(_, _, k + 1));
+          }
+          cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
         }
-        cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
       }
 
       // ---- KV ring advance: store prefetched block, issue next prefetch ----
@@ -544,8 +606,13 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
                                ? (sk_b - (n_block + 1) * kBlockN) : kBlockN;
         fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
             smemK + nxt * (kBlockN * kHeadDim), kbuf1);
-        fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
-            smemVT + nxt * (kHeadDim * kBlockN), vbuf1, kBlockN);
+        if constexpr (kVRowMajor) {
+          fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
+              smemVT + nxt * (kBlockN * kHeadDim), vbuf1);
+        } else {
+          fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
+              smemVT + nxt * (kHeadDim * kBlockN), vbuf1, kBlockN);
+        }
         if (n_block + 2 < n_blocks_eff) {
           const int kv_n2 = (sk_b - (n_block + 2) * kBlockN < kBlockN)
                                 ? (sk_b - (n_block + 2) * kBlockN) : kBlockN;
@@ -567,8 +634,14 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
     fa4_gmem_load<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(
         v_base, (int)v_rs, kv0, vbuf0);
     fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemK, kbuf0);
-    fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT, vbuf0,
-                                                                kBlockN);
+    if constexpr (kVRowMajor) {
+      fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                  vbuf0);
+    } else {
+      fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                  vbuf0,
+                                                                  kBlockN);
+    }
     __syncthreads();
 
     for (int n_block = 0; n_block < n_blocks_eff; ++n_block) {
@@ -602,6 +675,36 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
       }
 
       if constexpr (kIs_causal || kIs_local) {
+        // mask_fast: a causal block whose last column is still <= the first
+        // query row (+ offset) is fully unmasked — skip the mask loop.
+        const bool causal_full = kIs_causal && !kIs_local &&
+            (n_col0 + kBlockN - 1 <= m_row0 + win_off);
+        if (!kMaskFast || !causal_full) {
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int mm = 0; mm < size<1>(acc_S); ++mm) {
+              CUTE_UNROLL
+              for (int v = 0; v < size<0>(acc_S); ++v) {
+                const int gc = n_col0 + 16 * nn + col_base + v;
+                const int gr = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
+                bool keep = true;
+                if constexpr (kIs_causal) {
+                  if (gc > gr + win_off) keep = false;
+                }
+                if constexpr (kIs_local) {
+                  if (gc < gr + win_off - win_left) keep = false;
+                  if (gc > gr + win_off + win_right) keep = false;
+                }
+                if (!keep) acc_S(v, mm, nn) = -INFINITY;
+              }
+            }
+          }
+        }
+      }
+      // mask_fast: the KV-tail mask is only live on the last KV block.
+      const bool need_tail = (n_col0 + kBlockN > sk_b);
+      if (!kMaskFast || need_tail) {
         CUTE_UNROLL
         for (int nn = 0; nn < size<2>(acc_S); ++nn) {
           CUTE_UNROLL
@@ -609,28 +712,8 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
             CUTE_UNROLL
             for (int v = 0; v < size<0>(acc_S); ++v) {
               const int gc = n_col0 + 16 * nn + col_base + v;
-              const int gr = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
-              bool keep = true;
-              if constexpr (kIs_causal) {
-                if (gc > gr + win_off) keep = false;
-              }
-              if constexpr (kIs_local) {
-                if (gc < gr + win_off - win_left) keep = false;
-                if (gc > gr + win_off + win_right) keep = false;
-              }
-              if (!keep) acc_S(v, mm, nn) = -INFINITY;
+              if (gc >= sk_b) acc_S(v, mm, nn) = -INFINITY;
             }
-          }
-        }
-      }
-      CUTE_UNROLL
-      for (int nn = 0; nn < size<2>(acc_S); ++nn) {
-        CUTE_UNROLL
-        for (int mm = 0; mm < size<1>(acc_S); ++mm) {
-          CUTE_UNROLL
-          for (int v = 0; v < size<0>(acc_S); ++v) {
-            const int gc = n_col0 + 16 * nn + col_base + v;
-            if (gc >= sk_b) acc_S(v, mm, nn) = -INFINITY;
           }
         }
       }
@@ -677,22 +760,44 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
             vbuf1);
       }
 
-      CUTE_UNROLL
-      for (int k = 0; k < size<2>(tOrV); ++k) {
-        if (k == 0) {
-          cute::copy(smem_tiled_copy_V, tSsV(_, _, 0), tOrV_view(_, _, 0));
+      if constexpr (kVRowMajor) {
+        CUTE_UNROLL
+        for (int k = 0; k < size<2>(tOrV); ++k) {
+          CUTE_UNROLL
+          for (int n = 0; n < size<1>(tOrV); ++n) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(tOrV); ++v) {
+              auto cd = cB(v, n, k);
+              tOrV_view(v, n, k) =
+                  smemVT[fa4_swz(get<1>(cd) * kHeadDim + get<0>(cd))];
+            }
+          }
+          cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
         }
-        if (k + 1 < size<2>(tOrV)) {
-          cute::copy(smem_tiled_copy_V, tSsV(_, _, k + 1), tOrV_view(_, _, k + 1));
+      } else {
+        CUTE_UNROLL
+        for (int k = 0; k < size<2>(tOrV); ++k) {
+          if (k == 0) {
+            cute::copy(smem_tiled_copy_V, tSsV(_, _, 0), tOrV_view(_, _, 0));
+          }
+          if (k + 1 < size<2>(tOrV)) {
+            cute::copy(smem_tiled_copy_V, tSsV(_, _, k + 1), tOrV_view(_, _, k + 1));
+          }
+          cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
         }
-        cute::gemm(tiled_mma, rP(_, _, k), tOrV_view(_, _, k), acc_O);
       }
 
       __syncthreads();  // all warps done with smemK/smemVT
       if (n_block + 1 < n_blocks_eff) {
         fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemK, kbuf1);
-        fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT, vbuf1,
-                                                                    kBlockN);
+        if constexpr (kVRowMajor) {
+          fa4_sts_rm<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                      vbuf1);
+        } else {
+          fa4_sts_vt<kBlockN, kHeadDim, kNThreads, Traits::kKVChunks>(smemVT,
+                                                                      vbuf1,
+                                                                      kBlockN);
+        }
       }
       __syncthreads();  // staged block visible to all warps
     }
@@ -749,7 +854,8 @@ extern "C" int __PREFIX__fwd(
     float scale_log2, float softcap, int win_left, int win_right,
     void *stream) {
   using Traits = Fa4FwdTraits<__BM__, __BN__, __HD__, __NWARPS__, __CAUSAL__,
-                              __LOCAL__, __SOFTCAP__, __LSE__, __STAGES__>;
+                              __LOCAL__, __SOFTCAP__, __LSE__, __STAGES__,
+                              __KVRM__, __MASKFAST__>;
   // Sq: dense = seqlen; varlen = max_seqlen_q (host-computed) for grid sizing.
   const int num_m = __PREFIX__fa4_ceil_div(Sq, Traits::kBlockM);
   dim3 grid(num_m > 0 ? num_m : 1, B * Hq);
@@ -777,11 +883,15 @@ def emit_fa4_fwd_cu(backend: Backend, dtype: str = DType.Float16,
                     num_warps: int = 4, is_causal: bool = False,
                     is_local: bool = False, softcap: bool = False,
                     lse: bool = False, stages: int = 2,
+                    v_store: str = "vt", mask_fast: bool = False,
                     prefix: str = "fa4_") -> str:
     """Emit a self-contained FA4-forward `.cu` for one (dtype, config) key."""
     if not isinstance(backend, MarsBackend):
         raise NotImplementedError("fa4 codegen currently targets MarsBackend only")
     dt = _require(dtype)
+    if v_store not in ("vt", "rm"):
+        raise BackendFeatureError(
+            f"fa4 codegen: v_store must be 'vt' or 'rm' (got {v_store!r})")
     fa4_check_geometry(tile_m, tile_n, head_dim, num_warps, stages,
                        backend.max_smem_bytes)
     elem = ELEMENT_TYPE[dt]
@@ -795,6 +905,8 @@ def emit_fa4_fwd_cu(backend: Backend, dtype: str = DType.Float16,
         "SOFTCAP": "true" if softcap else "false",
         "LSE": "true" if lse else "false",
         "STAGES": stages,
+        "KVRM": "true" if v_store == "rm" else "false",
+        "MASKFAST": "true" if mask_fast else "false",
         "PREFIX": prefix,
     }
     src = _sub(_HEADER, {"ELEMENT": elem})

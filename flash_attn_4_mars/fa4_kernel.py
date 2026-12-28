@@ -41,13 +41,17 @@ class Fa4FwdKey:
     softcap: bool
     lse: bool
     stages: int
+    v_store: str = "vt"
+    mask_fast: bool = False
 
     def cache_tag(self) -> str:
         return (f"fa4_{self.dtype}_m{self.tile_m}_n{self.tile_n}_d{self.head_dim}"
                 f"_w{self.num_warps}_{'causal' if self.is_causal else 'dense'}"
                 f"{'_local' if self.is_local else ''}"
                 f"{'_sc' if self.softcap else ''}_{'lse' if self.lse else ''}"
-                f"_s{self.stages}")
+                f"_s{self.stages}"
+                f"{'_vrm' if self.v_store == 'rm' else ''}"
+                f"{'_mf' if self.mask_fast else ''}")
 
 
 class Fa4Forward:
@@ -64,7 +68,8 @@ class Fa4Forward:
                  head_dim: int = 64, tile_m: int = 64, tile_n: int = 64,
                  num_warps: int = 4, is_causal: bool = False,
                  is_local: bool = False, softcap: bool = False,
-                 lse: bool = False, stages: Optional[int] = None):
+                 lse: bool = False, stages: Optional[int] = None,
+                 v_store: str = "vt", mask_fast: bool = False):
         self.backend = backend
         self.dtype = dtype.lower()
         self.head_dim = head_dim
@@ -75,6 +80,8 @@ class Fa4Forward:
         self.is_local = is_local
         self.softcap = softcap
         self.lse = lse
+        self.v_store = v_store
+        self.mask_fast = mask_fast
         # dtype must have an fp32-accumulate MMA atom (fp8/fp32 rejected)
         backend.mma_atom(self.dtype, "float32")
         if stages is None:
@@ -85,7 +92,8 @@ class Fa4Forward:
         fa4_check_geometry(tile_m, tile_n, head_dim, num_warps, stages,
                            backend.max_smem_bytes)
         self.key = Fa4FwdKey(self.dtype, tile_m, tile_n, head_dim, num_warps,
-                             is_causal, is_local, softcap, lse, stages)
+                             is_causal, is_local, softcap, lse, stages,
+                             v_store, mask_fast)
 
     @property
     def smem_bytes(self) -> int:
@@ -99,7 +107,9 @@ class Fa4Forward:
         cu = emit_fa4_fwd_cu(self.backend, self.dtype, self.tile_m,
                              self.tile_n, self.head_dim, self.num_warps,
                              self.is_causal, self.is_local, self.softcap,
-                             self.lse, self.stages, prefix=_PREFIX)
+                             self.lse, self.stages,
+                             v_store=self.v_store, mask_fast=self.mask_fast,
+                             prefix=_PREFIX)
         tag = self.key.cache_tag()
         so_path = _disk_cache_path(cache_dir, tag, cu)
         if so_path is None or not os.path.exists(so_path):
