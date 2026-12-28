@@ -80,10 +80,12 @@ def main():
     assert torch.cuda.is_available()
     print(f"torch {torch.__version__}  device Mars GPU")
     print(f"FA4 cache: {os.environ.get('FA4_MARS_CACHE')}")
-    print(f"tile env: M={os.environ.get('FA4_TILE_M', '64')} "
-          f"N={os.environ.get('FA4_TILE_N', '64')} "
-          f"W={os.environ.get('FA4_NUM_WARPS', '4')} "
-          f"S={os.environ.get('FA4_STAGES', 'auto')}")
+    print(f"tile env: M={os.environ.get('FA4_TILE_M', '128')} "
+          f"N={os.environ.get('FA4_TILE_N', '32/64')} "
+          f"W={os.environ.get('FA4_NUM_WARPS', '8')} "
+          f"S={os.environ.get('FA4_STAGES', 'auto')} "
+          f"V={os.environ.get('FA4_V_STORE', 'rm')} "
+          f"MF={os.environ.get('FA4_MASK_FAST', '1')}")
 
     use_fa2 = not args.no_fa2
     shapes = []

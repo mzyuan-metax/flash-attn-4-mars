@@ -93,22 +93,25 @@ def _tile_overrides(head_dim: int = 64) -> Tuple[int, int, int, Optional[int],
                                                  str, bool]:
     """Tile config; env overrides (FA4_TILE_M/N, FA4_NUM_WARPS, FA4_STAGES).
 
-    Defaults: BM=64/BN=64/4 warps. For head_dim >= 128 a 2-stage KV ring does
-    not fit the 64 KB smem budget at BN=64, so the default drops to BN=32
-    (2-stage ring, measured faster than BN=64/1-stage on d=128).
+    Defaults (tuned on real hardware — see mars/reports/FA4_PERF_OPT_*.md):
+    BM=128/8 warps. head_dim < 128: BN=32 (2-stage KV ring; 32 KB smem fits
+    2 blocks/SM — measured best). head_dim >= 128: BN=64 with stages
+    auto-dropping to 1 (a 2-stage ring at BN=64 exceeds the 64 KB smem
+    budget). Row-major V staging (FA4_V_STORE) and the mask fast path
+    (FA4_MASK_FAST) default on — both measured wins.
 
     Codegen variant env overrides (benchmarking): FA4_V_STORE (vt|rm — V smem
     layout: transposed [D,N] scalar stores vs row-major [N,D] vectorized
     stores), FA4_MASK_FAST (1 — skip provably no-op mask loops).
     """
     import os
-    tile_m = int(os.environ.get("FA4_TILE_M", "64"))
-    default_n = 32 if head_dim >= 128 else 64
+    tile_m = int(os.environ.get("FA4_TILE_M", "128"))
+    default_n = 64 if head_dim >= 128 else 32
     tile_n = int(os.environ.get("FA4_TILE_N", str(default_n)))
-    num_warps = int(os.environ.get("FA4_NUM_WARPS", "4"))
+    num_warps = int(os.environ.get("FA4_NUM_WARPS", "8"))
     stages = os.environ.get("FA4_STAGES")
-    v_store = os.environ.get("FA4_V_STORE", "vt")
-    mask_fast = os.environ.get("FA4_MASK_FAST", "0") == "1"
+    v_store = os.environ.get("FA4_V_STORE", "rm")
+    mask_fast = os.environ.get("FA4_MASK_FAST", "1") == "1"
     return (tile_m, tile_n, num_warps,
             int(stages) if stages else None, v_store, mask_fast)
 
@@ -205,12 +208,12 @@ def _get_kernel(dtype: str, head_dim: int, is_causal: bool, is_local: bool,
                 softcap: bool, lse: bool) -> Fa4Forward:
     import os
     key = (dtype, head_dim, is_causal, is_local, softcap, lse,
-           os.environ.get("FA4_TILE_M", "64"),
-           os.environ.get("FA4_TILE_N", "32" if head_dim >= 128 else "64"),
-           os.environ.get("FA4_NUM_WARPS", "4"),
+           os.environ.get("FA4_TILE_M", "128"),
+           os.environ.get("FA4_TILE_N", "64" if head_dim >= 128 else "32"),
+           os.environ.get("FA4_NUM_WARPS", "8"),
            os.environ.get("FA4_STAGES", ""),
-           os.environ.get("FA4_V_STORE", "vt"),
-           os.environ.get("FA4_MASK_FAST", "0"))
+           os.environ.get("FA4_V_STORE", "rm"),
+           os.environ.get("FA4_MASK_FAST", "1"))
     kern = _KERNEL_CACHE.get(key)
     if kern is None:
         tile_m, tile_n, num_warps, stages, v_store, mask_fast = \
