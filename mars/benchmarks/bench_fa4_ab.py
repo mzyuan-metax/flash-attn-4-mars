@@ -81,9 +81,9 @@ def main():
             for c in (False, True):
                 run_one(f"D{D}_S{S}_c{int(c)}", B, H, S, D, c)
 
-    # headline benchmark shapes
-    if not a.skip_headline and 64 in ds and 128 in ds:
-        for D in (64, 128):
+    # headline benchmark shapes (B1 H8 S4096, per selected head_dim)
+    if not a.skip_headline:
+        for D in ds:
             for c in (False, True):
                 run_one(f"head_D{D}_c{int(c)}", 1, 8, 4096, D, c)
 
