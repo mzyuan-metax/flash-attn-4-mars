@@ -254,7 +254,7 @@ def _bundle_configs(head_dim: int) -> tuple:
 
 
 def _get_kernel(dtype: str, head_dim: int, is_causal: bool, is_local: bool,
-                softcap: bool, lse: bool) -> Fa4Forward:
+                softcap: bool, lse: bool):
     import os
     if _any_tile_env_set():
         # legacy single-config path: full env control (benchmarking/AB)
