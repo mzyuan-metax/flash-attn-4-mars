@@ -20,6 +20,9 @@
 | L1.4 elementwise 微削减 | +3–8% | 未启动（等实现令后续批次；整 warp rescale 跳过候选已设计） | — | 待实现 |
 | §8 增补：gmem V 预转置 | 潜在 V 侧最大剩余收益（消 B3 两难） | 未启动（探针门禁：PM2 对照组） | — | 待 PM2 |
 | §8 增补：整 warp rescale 跳过 | 数值精确、低风险、跳过率 ~90% 量级 | 未启动 | — | 待实现 |
+| L2.1 config 表 host 框架 | 一次发射 N config + (head_dim, causal, S 桶) 查表（仿 FA2-Mars host dispatch；框架先行） | 框架落地：emit_fa4_fwd_bundle_cu（kernel 模板单次 + N traits 实例 + fa4_fwd_c<i> 启动器）+ Fa4BundleSpec/Handle（select_index 桶查表，空表=默认档全桶）；D64 4 档 / D128 5 档 bundle 本地 htcc 真编译+加载通过（42s/55s，单 TU）；env 覆盖检测→单 config 回退路径保留；坏 config 几何门禁经 bundle 生效 | 待真机（首调编译时长 + 选择正确性由 PM1/测试套覆盖） | **桌面达成** |
+| PM2 bank 矩阵探针源 | 存储×swizzle×装载模式矩阵源码 + 编译验证（执行留真机） | pm2_bank_probe.cu 落地：3 存储模式（rm 向量/vt 标量转置/vtvec 预转置向量）× 4 swizzle（none/sw333/dimgrp16/fa2 Sw<2,4,2>）× 2 装载模式（rm 标量跨步/vt 64-bit 连续）+ oracle 自检；本地 htcc 编译+链接通过（40 kernel 实例，6.8s） | 待真机执行（复工测试令后） | **桌面达成（源码+编译）** |
+| PM1 探针 runner | 小形状数值探针 runner（执行留真机） | pm1_probe.sh 落地：8 配置（2 对照 + 2 现默认 + 4 FA2 候选）× test_fa4_mars.py --smoke/全量，PASS 门禁语义（任一 config 数值失败即阻断其入 PM8）；bash -n 过 | 待真机执行 | **桌面达成（runner）** |
 
 ## 2. 触发器状态
 

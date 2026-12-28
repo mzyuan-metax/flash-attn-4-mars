@@ -17,7 +17,8 @@ import math
 from typing import Optional, Tuple
 
 from ._bridge import Backend, BackendFeatureError, DType, LocalMarsRuntime
-from .fa4_kernel import Fa4Forward, default_runtime_config
+from .fa4_kernel import (Fa4BundleSpec, Fa4Forward,
+                         default_runtime_config)
 
 __all__ = ["flash_attn_func", "flash_attn_varlen_func",
            "flash_attn_qkvpacked_func", "resolve_window",
@@ -209,29 +210,81 @@ def _validate_dense(q, k, v):
 
 _KERNEL_CACHE = {}
 
+_TILE_ENVS = ("FA4_TILE_M", "FA4_TILE_N", "FA4_NUM_WARPS", "FA4_WARP_M",
+              "FA4_WARP_N", "FA4_STAGES", "FA4_V_STORE", "FA4_MASK_FAST")
+
+
+def _any_tile_env_set() -> bool:
+    import os
+    return any(name in os.environ for name in _TILE_ENVS)
+
+
+def _bundle_configs(head_dim: int) -> tuple:
+    """L2.1 candidate tile configs per head_dim (framework default).
+
+    Index 0 = the current real-machine-tuned default and serves every
+    seqlen bucket until the post-PM8 sweep fills a per-bucket table.
+    Remaining entries = L1.1/L1.2 candidates + legacy control (compiled
+    into the same artifact; the host table picks per shape without
+    recompiles — FA2-Mars host-dispatch shape).
+    """
+    if head_dim >= 128:
+        return (
+            {"tile_m": 128, "tile_n": 64, "num_warps": 8, "stages": 1,
+             "v_store": "rm", "mask_fast": True},   # 0: current default
+            {"tile_m": 128, "tile_n": 64, "num_warps": 4, "stages": 1,
+             "v_store": "rm", "mask_fast": True},   # 1: FA2-style 4w
+            {"tile_m": 128, "tile_n": 32, "num_warps": 8, "stages": 2,
+             "v_store": "rm", "mask_fast": True},   # 2: m128n32w8 s2
+            {"tile_m": 64, "tile_n": 32, "num_warps": 4, "stages": 2,
+             "v_store": "vt", "mask_fast": False},  # 3: legacy control
+            {"tile_m": 64, "tile_n": 16, "num_warps": 4, "stages": 2,
+             "v_store": "rm", "mask_fast": True},   # 4: 2-block candidate
+        )
+    return (
+        {"tile_m": 128, "tile_n": 32, "num_warps": 8, "stages": 2,
+         "v_store": "rm", "mask_fast": True},   # 0: current default
+        {"tile_m": 128, "tile_n": 64, "num_warps": 4, "stages": 2,
+         "v_store": "rm", "mask_fast": True},   # 1: FA2-style m128n64w4
+        {"tile_m": 128, "tile_n": 32, "num_warps": 4, "stages": 2,
+         "v_store": "rm", "mask_fast": True},   # 2: FA2-style m128n32w4
+        {"tile_m": 64, "tile_n": 64, "num_warps": 4, "stages": 2,
+         "v_store": "vt", "mask_fast": False},  # 3: legacy control
+    )
+
 
 def _get_kernel(dtype: str, head_dim: int, is_causal: bool, is_local: bool,
                 softcap: bool, lse: bool) -> Fa4Forward:
     import os
-    key = (dtype, head_dim, is_causal, is_local, softcap, lse,
-           os.environ.get("FA4_TILE_M", "128"),
-           os.environ.get("FA4_TILE_N", "64" if head_dim >= 128 else "32"),
-           os.environ.get("FA4_NUM_WARPS", "8"),
-           os.environ.get("FA4_STAGES", ""),
-           os.environ.get("FA4_V_STORE", "rm"),
-           os.environ.get("FA4_MASK_FAST", "1"),
-           os.environ.get("FA4_WARP_M", ""),
-           os.environ.get("FA4_WARP_N", "1"))
+    if _any_tile_env_set():
+        # legacy single-config path: full env control (benchmarking/AB)
+        key = ("env", dtype, head_dim, is_causal, is_local, softcap, lse,
+               tuple(os.environ.get(name, "") for name in _TILE_ENVS))
+        kern = _KERNEL_CACHE.get(key)
+        if kern is None:
+            tile_m, tile_n, num_warps, stages, v_store, mask_fast, \
+                warp_m, warp_n = _tile_overrides(head_dim)
+            spec = Fa4Forward(get_fa4_backend(), dtype=dtype, head_dim=head_dim,
+                              tile_m=tile_m, tile_n=tile_n,
+                              num_warps=num_warps,
+                              is_causal=is_causal, is_local=is_local,
+                              softcap=softcap, lse=lse, stages=stages,
+                              v_store=v_store, mask_fast=mask_fast,
+                              warp_m=warp_m, warp_n=warp_n)
+            kern = spec.build(runtime=_runtime(),
+                              cache_dir=_STATE["cache_dir"])
+            _KERNEL_CACHE[key] = kern
+        return kern
+    # L2.1 bundle path: N configs in one artifact, host table selects per
+    # (head_dim, causal, seqlen bucket); launch() picks via select_index.
+    key = ("bundle", dtype, head_dim, is_causal, is_local, softcap, lse)
     kern = _KERNEL_CACHE.get(key)
     if kern is None:
-        tile_m, tile_n, num_warps, stages, v_store, mask_fast, \
-            warp_m, warp_n = _tile_overrides(head_dim)
-        spec = Fa4Forward(get_fa4_backend(), dtype=dtype, head_dim=head_dim,
-                          tile_m=tile_m, tile_n=tile_n, num_warps=num_warps,
-                          is_causal=is_causal, is_local=is_local,
-                          softcap=softcap, lse=lse, stages=stages,
-                          v_store=v_store, mask_fast=mask_fast,
-                          warp_m=warp_m, warp_n=warp_n)
+        spec = Fa4BundleSpec(get_fa4_backend(), dtype=dtype,
+                             head_dim=head_dim,
+                             configs=_bundle_configs(head_dim),
+                             is_causal=is_causal, is_local=is_local,
+                             softcap=softcap, lse=lse)
         kern = spec.build(runtime=_runtime(), cache_dir=_STATE["cache_dir"])
         _KERNEL_CACHE[key] = kern
     return kern

@@ -159,6 +159,9 @@ __device__ __forceinline__ int fa4_swz(int off) {
   return off ^ ((off & 0x1C0) >> 3);
 }
 
+// shared by all launchers (single + bundle emission)
+static inline int fa4_ceil_div(int a, int b) { return (a + b - 1) / b; }
+
 // ---- vectorized gmem -> register-buffer loads (128-bit, row-guarded) ----
 // Tile [ROWS, HD] row-major at gmem (row stride gss). Invalid rows (>=
 // n_valid) load as zero. NCHUNK = ROWS*(HD/8)/NTHR chunks per thread.
@@ -937,8 +940,6 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
 """
 
 _LAUNCHER = """\
-static inline int __PREFIX__fa4_ceil_div(int a, int b) { return (a + b - 1) / b; }
-
 extern "C" int __PREFIX__fwd(
     const void *Q, const void *K, const void *V, void *O, void *LSE,
     const void *cu_q, const void *cu_k,
@@ -954,7 +955,7 @@ extern "C" int __PREFIX__fwd(
                               __KVRM__, __MASKFAST__, __THRM__, __THRN__,
                               __VALM__, __VALN__>;
   // Sq: dense = seqlen; varlen = max_seqlen_q (host-computed) for grid sizing.
-  const int num_m = __PREFIX__fa4_ceil_div(Sq, Traits::kBlockM);
+  const int num_m = fa4_ceil_div(Sq, Traits::kBlockM);
   dim3 grid(num_m > 0 ? num_m : 1, B * Hq);
   dim3 block(Traits::kNThreads, 1, 1);
   fa4_fwd_kernel<Traits><<<grid, block, 0, (hcStream_t)stream>>>(
@@ -966,6 +967,38 @@ extern "C" int __PREFIX__fwd(
   return (int)hcGetLastError();
 }
 """
+
+# Bundle variant: indexed launcher name (fa4_fwd_c<i>) for multi-config
+# emission (L2.1). Identical body to _LAUNCHER otherwise.
+_LAUNCHER_T = """\
+extern "C" int __PREFIX__fwd_c__CIDX__(
+    const void *Q, const void *K, const void *V, void *O, void *LSE,
+    const void *cu_q, const void *cu_k,
+    int B, int Sq, int Sk, int Hq, int Hkv, int total_q,
+    long q_sb, long q_sh, long q_rs,
+    long k_sb, long k_sh, long k_rs,
+    long v_sb, long v_sh, long v_rs,
+    long o_sb, long o_sh, long o_rs,
+    float scale_log2, float softcap, int win_left, int win_right,
+    void *stream) {
+  using Traits = Fa4FwdTraits<__BM__, __BN__, __HD__, __NWARPS__, __CAUSAL__,
+                              __LOCAL__, __SOFTCAP__, __LSE__, __STAGES__,
+                              __KVRM__, __MASKFAST__, __THRM__, __THRN__,
+                              __VALM__, __VALN__>;
+  // Sq: dense = seqlen; varlen = max_seqlen_q (host-computed) for grid sizing.
+  const int num_m = fa4_ceil_div(Sq, Traits::kBlockM);
+  dim3 grid(num_m > 0 ? num_m : 1, B * Hq);
+  dim3 block(Traits::kNThreads, 1, 1);
+  fa4_fwd_kernel<Traits><<<grid, block, 0, (hcStream_t)stream>>>(
+      (const Element *)Q, (const Element *)K, (const Element *)V, (Element *)O,
+      (float *)LSE, (const int *)cu_q, (const int *)cu_k,
+      Sq, Sk, Hq, Hkv, total_q,
+      q_sb, q_sh, q_rs, k_sb, k_sh, k_rs, v_sb, v_sh, v_rs, o_sb, o_sh, o_rs,
+      scale_log2, softcap, win_left, win_right);
+  return (int)hcGetLastError();
+}
+"""
+
 
 
 def _sub(template: str, mapping: dict) -> str:
@@ -1015,4 +1048,64 @@ def emit_fa4_fwd_cu(backend: Backend, dtype: str = DType.Float16,
     src = _sub(_HEADER, {"ELEMENT": elem})
     src += _sub(_KERNEL, subst)
     src += _sub(_LAUNCHER, subst)
+    return src
+
+
+def emit_fa4_fwd_bundle_cu(backend: Backend, dtype: str = DType.Float16,
+                           head_dim: int = 64, is_causal: bool = False,
+                           is_local: bool = False, softcap: bool = False,
+                           lse: bool = False, configs: tuple = (),
+                           prefix: str = "fa4_") -> str:
+    """Emit one `.cu` holding N tile-config instantiations (L2.1 framework).
+
+    ``configs`` is a sequence of dicts with keys ``tile_m, tile_n,
+    num_warps, stages`` and optional ``warp_m, warp_n, v_store, mask_fast``
+    (stages None -> auto per config). The header and the kernel template
+    are emitted once (they are config-independent given fixed dtype/flags);
+    each config gets a traits instantiation via its own
+    ``extern "C" <prefix>fwd_c<i>`` launcher (i = config index) — the
+    FA2-Mars-style pre-generated multi-config shape, host side selecting via
+    a (head_dim, causal, seqlen bucket) table.
+    """
+    if not isinstance(backend, MarsBackend):
+        raise NotImplementedError("fa4 codegen currently targets MarsBackend only")
+    dt = _require(dtype)
+    configs = tuple(configs)
+    if not configs:
+        raise BackendFeatureError("fa4 bundle: configs must be non-empty")
+    elem = ELEMENT_TYPE[dt]
+    src = _sub(_HEADER, {"ELEMENT": elem})
+    src += _sub(_KERNEL, {"ELEMENT": elem,
+                          "ATOM": _ATOM_FOR[dt],
+                          "SMEM_COPY": _SMEM_COPY[dt]})
+    for i, cfg in enumerate(configs):
+        tile_m = cfg["tile_m"]
+        tile_n = cfg["tile_n"]
+        num_warps = cfg["num_warps"]
+        warp_m = cfg.get("warp_m", num_warps)
+        warp_n = cfg.get("warp_n", 1)
+        stages = cfg.get("stages")
+        if stages is None:
+            stages = 2 if fa4_smem_bytes(tile_m, tile_n, head_dim, 2) \
+                <= backend.max_smem_bytes else 1
+        fa4_check_geometry(tile_m, tile_n, head_dim, num_warps, stages,
+                           backend.max_smem_bytes, warp_m=warp_m,
+                           warp_n=warp_n)
+        subst = {
+            "ELEMENT": elem,
+            "ATOM": _ATOM_FOR[dt],
+            "SMEM_COPY": _SMEM_COPY[dt],
+            "BM": tile_m, "BN": tile_n, "HD": head_dim, "NWARPS": num_warps,
+            "THRM": warp_m, "THRN": warp_n, "VALM": 1, "VALN": 1,
+            "CAUSAL": "true" if is_causal else "false",
+            "LOCAL": "true" if is_local else "false",
+            "SOFTCAP": "true" if softcap else "false",
+            "LSE": "true" if lse else "false",
+            "STAGES": stages,
+            "KVRM": "true" if cfg.get("v_store", "vt") == "rm" else "false",
+            "MASKFAST": "true" if cfg.get("mask_fast", False) else "false",
+            "PREFIX": prefix,
+            "CIDX": i,
+        }
+        src += _sub(_LAUNCHER_T, subst)
     return src

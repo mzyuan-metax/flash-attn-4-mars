@@ -14,9 +14,11 @@ from typing import Optional
 
 from ._bridge import (Backend, BackendFeatureError, DType, LocalMarsRuntime,
                       MarsCompileConfig, load_launcher)
-from .fa4_codegen import emit_fa4_fwd_cu, fa4_check_geometry, fa4_smem_bytes
+from .fa4_codegen import (emit_fa4_fwd_bundle_cu, emit_fa4_fwd_cu,
+                          fa4_check_geometry, fa4_smem_bytes)
 
-__all__ = ["Fa4Forward", "Fa4ForwardHandle", "default_runtime_config"]
+__all__ = ["Fa4Forward", "Fa4ForwardHandle", "Fa4BundleSpec",
+           "Fa4BundleHandle", "default_runtime_config"]
 
 _PREFIX = "fa4_"
 
@@ -203,3 +205,144 @@ def _write_disk_cache(cache_dir: Optional[str], tag: str, cu_src: str,
     # also keep the source next to it for debugging
     with open(dst + ".cu", "w") as f:
         f.write(cu_src)
+
+
+# ---- L2.1: multi-config bundle (FA2-Mars-style host dispatch) ----
+
+@dataclass(frozen=True)
+class Fa4BundleKey:
+    dtype: str
+    head_dim: int
+    is_causal: bool
+    is_local: bool
+    softcap: bool
+    lse: bool
+    configs_hash: str
+
+    def cache_tag(self) -> str:
+        return (f"fa4b_{self.dtype}_d{self.head_dim}_"
+                f"{'causal' if self.is_causal else 'dense'}"
+                f"{'_local' if self.is_local else ''}"
+                f"{'_sc' if self.softcap else ''}_{'lse' if self.lse else ''}"
+                f"_{self.configs_hash}")
+
+
+class Fa4BundleSpec:
+    """N tile configs for one feature key, emitted as a single `.cu`/`.so`.
+
+    ``configs``: tuple of dicts with keys ``tile_m, tile_n, num_warps,
+    stages`` (None = auto) and optional ``warp_m, warp_n, v_store,
+    mask_fast``. The kernel template is emitted once; each config gets an
+    ``extern "C" <prefix>fwd_c<i>`` launcher. Host side selects the config
+    index via ``select_index`` (seqlen buckets) against ``table`` — the
+    FA2-Mars host-dispatch shape. Framework default: empty table -> the
+    first config (the real-machine-tuned default) serves every bucket;
+    per-bucket entries are filled after the PM8 sweep.
+    """
+
+    def __init__(self, backend: Backend, dtype: str = DType.Float16,
+                 head_dim: int = 64, configs: tuple = (),
+                 is_causal: bool = False, is_local: bool = False,
+                 softcap: bool = False, lse: bool = False,
+                 table: Optional[dict] = None):
+        import json
+        self.backend = backend
+        self.dtype = dtype.lower()
+        self.head_dim = head_dim
+        backend.mma_atom(self.dtype, "float32")
+        canon = []
+        for cfg in configs:
+            c = dict(cfg)
+            c.setdefault("warp_m", c["num_warps"])
+            c.setdefault("warp_n", 1)
+            c.setdefault("v_store", "vt")
+            c.setdefault("mask_fast", False)
+            if c.get("stages") is None:
+                c["stages"] = 2 if fa4_smem_bytes(
+                    c["tile_m"], c["tile_n"], head_dim, 2) \
+                    <= backend.max_smem_bytes else 1
+            fa4_check_geometry(c["tile_m"], c["tile_n"], head_dim,
+                               c["num_warps"], c["stages"],
+                               backend.max_smem_bytes,
+                               warp_m=c["warp_m"], warp_n=c["warp_n"])
+            canon.append((c["tile_m"], c["tile_n"], c["num_warps"],
+                          c["warp_m"], c["warp_n"], c["stages"],
+                          c["v_store"], bool(c["mask_fast"])))
+        self.configs = tuple(
+            dict(tile_m=t[0], tile_n=t[1], num_warps=t[2], warp_m=t[3],
+                 warp_n=t[4], stages=t[5], v_store=t[6], mask_fast=t[7])
+            for t in canon)
+        self.is_causal = is_causal
+        self.is_local = is_local
+        self.softcap = softcap
+        self.lse = lse
+        self.table = dict(table or {})
+        import hashlib
+        blob = json.dumps([list(c) for c in canon], separators=(",", ":"))
+        self.key = Fa4BundleKey(
+            self.dtype, head_dim, is_causal, is_local, softcap, lse,
+            hashlib.sha256(blob.encode()).hexdigest()[:16])
+
+    def select_index(self, seqlen: int) -> int:
+        """Config index for a seqlen (bucket 0: <=1024, 1: <=4096, 2: else).
+
+        Empty table (framework default) -> config 0 for every bucket.
+        """
+        bucket = 0 if seqlen <= 1024 else (1 if seqlen <= 4096 else 2)
+        idx = self.table.get(bucket)
+        return 0 if idx is None else idx
+
+    def build(self, runtime: Optional[LocalMarsRuntime] = None,
+              cache_dir: Optional[str] = None) -> "Fa4BundleHandle":
+        runtime = runtime or LocalMarsRuntime(default_runtime_config())
+        cu = emit_fa4_fwd_bundle_cu(
+            self.backend, self.dtype, self.head_dim,
+            is_causal=self.is_causal, is_local=self.is_local,
+            softcap=self.softcap, lse=self.lse, configs=self.configs,
+            prefix=_PREFIX)
+        tag = self.key.cache_tag()
+        so_path = _disk_cache_path(cache_dir, tag, cu)
+        if so_path is None or not os.path.exists(so_path):
+            so_path = runtime.build(cu, tag=tag)
+            if cache_dir:
+                _write_disk_cache(cache_dir, tag, cu, so_path)
+        lib = ctypes.CDLL(so_path)
+        launchers = []
+        for i in range(len(self.configs)):
+            fn = getattr(lib, f"{_PREFIX}fwd_c{i}")
+            fn.restype = ctypes.c_int
+            fn.argtypes = ([ctypes.c_void_p] * 7 + [ctypes.c_int] * 6 +
+                           [ctypes.c_long] * 12 + [ctypes.c_float] * 2 +
+                           [ctypes.c_int] * 2 + [ctypes.c_void_p])
+            launchers.append(fn)
+        return Fa4BundleHandle(lib, launchers, self, so_path)
+
+
+class Fa4BundleHandle:
+    """Compiled multi-config bundle; launch selects config by seqlen."""
+
+    def __init__(self, lib, launchers, spec: Fa4BundleSpec, so_path: str):
+        self._lib = lib
+        self._launchers = launchers
+        self.spec = spec
+        self.so_path = so_path
+
+    def launch(self, q, k, v, o, lse, cu_q, cu_k, B, Sq, Sk, Hq, Hkv,
+               total_q, q_strides, k_strides, v_strides, o_strides,
+               scale_log2, softcap, win_left, win_right, stream=None):
+        """Raw launch; config selected via spec.select_index(max(Sq, Sk))."""
+        import torch
+        if stream is None:
+            stream = torch.cuda.current_stream().cuda_stream
+        idx = self.spec.select_index(max(Sq, Sk))
+        rc = self._launchers[idx](
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), o.data_ptr(),
+            lse.data_ptr() if lse is not None else None,
+            cu_q.data_ptr() if cu_q is not None else None,
+            cu_k.data_ptr() if cu_k is not None else None,
+            B, Sq, Sk, Hq, Hkv, total_q,
+            *q_strides, *k_strides, *v_strides, *o_strides,
+            scale_log2, softcap, win_left, win_right, stream)
+        if rc != 0:
+            raise RuntimeError(f"fa4_fwd bundle launch error rc={rc}")
+        return rc
