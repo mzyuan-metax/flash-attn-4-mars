@@ -59,12 +59,36 @@ def fa4_smem_bytes(tile_m: int, tile_n: int, head_dim: int, stages: int) -> int:
 
 def fa4_check_geometry(tile_m: int, tile_n: int, head_dim: int,
                        num_warps: int, stages: int,
-                       max_smem_bytes: int = 64 * 1024) -> None:
+                       max_smem_bytes: int = 64 * 1024,
+                       warp_m: int = None, warp_n: int = None) -> None:
     """Geometry gates for the fa4 codegen (raises BackendFeatureError)."""
-    if tile_m != 16 * num_warps:
+    if warp_m is None:
+        warp_m, warp_n = num_warps, 1
+    if warp_n is None:
+        warp_n = 1
+    if warp_m * warp_n != num_warps:
         raise BackendFeatureError(
-            f"fa4: tile_m must equal 16*num_warps (TiledMMA M-band layout; "
-            f"got tile_m={tile_m}, num_warps={num_warps})")
+            f"fa4: warp_m*warp_n ({warp_m}*{warp_n}) must equal num_warps "
+            f"({num_warps})")
+    if warp_n != 1:
+        # 2-D warp tiling would split each row's columns across warps, making
+        # row_max/row_sum partial per warp — the quad reduction only covers
+        # one warp's column groups. Cross-warp row-stat reduction is not
+        # implemented; keep warp_n == 1 (all FA2-style configs are warp_n=1).
+        raise BackendFeatureError(
+            f"fa4: warp_n != 1 is not supported (row stats would be partial "
+            f"per warp; got warp_n={warp_n})")
+    # FA2-style multi-M-band: tile_m may exceed 16*num_warps; each warp then
+    # owns tile_m/(16*warp_m) M-bands (cute auto-repeat; row stats are
+    # per-band arrays in the kernel).
+    if tile_m % (16 * warp_m) != 0 or tile_m < 16 * warp_m:
+        raise BackendFeatureError(
+            f"fa4: tile_m ({tile_m}) must be a multiple of 16*warp_m "
+            f"({16 * warp_m}) and >= it")
+    if tile_n % (16 * warp_n) != 0 or tile_n < 16 * warp_n:
+        raise BackendFeatureError(
+            f"fa4: tile_n ({tile_n}) must be a multiple of 16*warp_n "
+            f"({16 * warp_n}) and >= it")
     if head_dim % 16 != 0 or tile_n % 16 != 0:
         raise BackendFeatureError("fa4: head_dim/tile_n must be multiples of 16")
     if stages not in (1, 2):
@@ -202,7 +226,8 @@ __device__ __forceinline__ void fa4_sts_vt(Element *__restrict__ smem,
 
 _KERNEL = """\
 template <int BM_, int BN_, int HD_, int NW_, bool CAUSAL_, bool LOCAL_,
-          bool SOFTCAP_, bool LSE_, int STAGES_, bool KVRM_, bool MASKFAST_>
+          bool SOFTCAP_, bool LSE_, int STAGES_, bool KVRM_, bool MASKFAST_,
+          int THRM_, int THRN_, int VALM_, int VALN_>
 struct Fa4FwdTraits {
   static constexpr int kBlockM = BM_;
   static constexpr int kBlockN = BN_;
@@ -210,6 +235,22 @@ struct Fa4FwdTraits {
   static constexpr int kNWarps = NW_;
   static constexpr int kNThreads = NW_ * FA4_WARP;
   static constexpr int kStages = STAGES_;
+  // TiledMMA thread tiling: warp (wm, wn) with wm*wn = kNWarps. Only
+  // warp_n == 1 is supported (row stats quad reduction covers one warp's
+  // column groups; host-gated in fa4_check_geometry).
+  static constexpr int kThrM = THRM_;
+  static constexpr int kThrN = THRN_;
+  // Value layout: inert in this cute version (ValLayoutMNK enters only the
+  // TiledShape divisibility asserts and the get_layout* visualization
+  // helpers; thrfrg_* partitions atom -> thr -> rest regardless). Kept as
+  // template parameters for API completeness; FA2-style configs rely on the
+  // auto-repeat below exactly like FA2-Mars (ValLayoutMNK = (1,1,1) there).
+  static constexpr int kValM = VALM_;
+  static constexpr int kValN = VALN_;
+  // M-bands / N-tiles owned per warp via cute auto-repeat (the FA2-style
+  // multi-band structure: e.g. m128n64w4 -> kMmaM=2, kMmaN=4).
+  static constexpr int kMmaM = kBlockM / (16 * kThrM);
+  static constexpr int kMmaN = kBlockN / (16 * kThrN);
   // V smem layout: false = transposed [D, N] (scalar stores);
   // true = row-major [N, D] (vectorized stores, B operand RowMajor).
   static constexpr bool kVRowMajor = KVRM_;
@@ -226,8 +267,8 @@ struct Fa4FwdTraits {
   static constexpr bool kLSE = LSE_;
   using MMA_Atom_16x16x16 = MMA_Atom<__ATOM__>;
   using TiledMma = TiledMMA<MMA_Atom_16x16x16,
-                            Layout<Shape<Int<kNWarps>, _1, _1>>,
-                            Layout<Shape<_1, _1, _1>>>;
+                            Layout<Shape<Int<kThrM>, Int<kThrN>, _1>>,
+                            Layout<Shape<Int<kValM>, Int<kValN>, _1>>>;
   using SmemCopyAtom = __SMEM_COPY__;
   using SmemLayoutQ = decltype(tile_to_shape(
       composition(Swizzle<3, 3, 3>{},
@@ -279,6 +320,7 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   constexpr bool kLSE = Traits::kLSE;
   constexpr bool kVRowMajor = Traits::kVRowMajor;
   constexpr bool kMaskFast = Traits::kMaskFast;
+  constexpr int kMmaM = Traits::kMmaM;  // M-bands per warp (FA2-style >= 1)
 
   const int tidx = threadIdx.x;
   const int w = tidx / FA4_WARP;
@@ -420,9 +462,19 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   fa4_vec4_t kbuf1[Traits::kKVChunks];
   fa4_vec4_t vbuf1[Traits::kKVChunks];
 
-  // row stats + accumulators
-  float row_max = -INFINITY;
-  float row_sum = 0.0f;
+  // Row stats + accumulators. Row stats are per-MMA_M-band arrays: band mm
+  // of warp w owns rows {m_row0 + 16*(kNWarps*mm + w) + t%16}; the quad
+  // group (same t%16, q = t/16 in 0..3, same warp) shares one row and
+  // covers its 16-column group, so per-band quad_max/quad_sum are exact
+  // per-row reductions. For kMmaM == 1 (the historical structure) the
+  // single-element arrays unroll to the original scalar code.
+  float row_max[kMmaM];
+  float row_sum[kMmaM];
+  CUTE_UNROLL
+  for (int mm = 0; mm < kMmaM; ++mm) {
+    row_max[mm] = -INFINITY;
+    row_sum[mm] = 0.0f;
+  }
   CUTE_UNROLL
   for (int i = 0; i < size(acc_O); ++i) acc_O(i) = 0.0f;
 
@@ -541,31 +593,50 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
         }
       }
 
-      // ---- online softmax (64-lane quad reductions) ----
-      float rmax = -INFINITY;
+      // ---- online softmax (per-MMA_M band; 64-lane quad reductions) ----
       CUTE_UNROLL
-      for (int i = 0; i < size(acc_S); ++i) rmax = fmaxf(rmax, acc_S(i));
-      rmax = fa4_quad_max(rmax);
-      const float m_new = fmaxf(row_max, rmax);
-
-      if (m_new == -INFINITY) {
-        // fully-masked rows so far: P = 0; stats stay -inf/0
+      for (int mm = 0; mm < kMmaM; ++mm) {
+        float rmax = -INFINITY;
         CUTE_UNROLL
-        for (int i = 0; i < size(acc_S); ++i) acc_S(i) = 0.0f;
-      } else {
-        const float rescale = (row_max == -INFINITY)
-            ? 0.0f : __builtin_exp2f(row_max - m_new);
-        row_max = m_new;
-        float rsum_local = 0.0f;
-        CUTE_UNROLL
-        for (int i = 0; i < size(acc_S); ++i) {
-          const float p = __builtin_exp2f(acc_S(i) - m_new);
-          acc_S(i) = p;
-          rsum_local += p;
+        for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+          CUTE_UNROLL
+          for (int v = 0; v < size<0>(acc_S); ++v) {
+            rmax = fmaxf(rmax, acc_S(v, mm, nn));
+          }
         }
-        row_sum = row_sum * rescale + fa4_quad_sum(rsum_local);
-        CUTE_UNROLL
-        for (int i = 0; i < size(acc_O); ++i) acc_O(i) *= rescale;
+        rmax = fa4_quad_max(rmax);
+        const float m_new = fmaxf(row_max[mm], rmax);
+
+        if (m_new == -INFINITY) {
+          // fully-masked rows so far: P = 0; stats stay -inf/0
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_S); ++v) acc_S(v, mm, nn) = 0.0f;
+          }
+        } else {
+          const float rescale = (row_max[mm] == -INFINITY)
+              ? 0.0f : __builtin_exp2f(row_max[mm] - m_new);
+          row_max[mm] = m_new;
+          float rsum_local = 0.0f;
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_S); ++v) {
+              const float p = __builtin_exp2f(acc_S(v, mm, nn) - m_new);
+              acc_S(v, mm, nn) = p;
+              rsum_local += p;
+            }
+          }
+          row_sum[mm] = row_sum[mm] * rescale + fa4_quad_sum(rsum_local);
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_O); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_O); ++v) {
+              acc_O(v, mm, nn) *= rescale;
+            }
+          }
+        }
       }
 
       // ---- P -> A register reinterpretation (probe-validated) ----
@@ -722,29 +793,50 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
         }
       }
 
-      float rmax = -INFINITY;
+      // ---- online softmax (per-MMA_M band; 64-lane quad reductions) ----
       CUTE_UNROLL
-      for (int i = 0; i < size(acc_S); ++i) rmax = fmaxf(rmax, acc_S(i));
-      rmax = fa4_quad_max(rmax);
-      const float m_new = fmaxf(row_max, rmax);
-
-      if (m_new == -INFINITY) {
+      for (int mm = 0; mm < kMmaM; ++mm) {
+        float rmax = -INFINITY;
         CUTE_UNROLL
-        for (int i = 0; i < size(acc_S); ++i) acc_S(i) = 0.0f;
-      } else {
-        const float rescale = (row_max == -INFINITY)
-            ? 0.0f : __builtin_exp2f(row_max - m_new);
-        row_max = m_new;
-        float rsum_local = 0.0f;
-        CUTE_UNROLL
-        for (int i = 0; i < size(acc_S); ++i) {
-          const float p = __builtin_exp2f(acc_S(i) - m_new);
-          acc_S(i) = p;
-          rsum_local += p;
+        for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+          CUTE_UNROLL
+          for (int v = 0; v < size<0>(acc_S); ++v) {
+            rmax = fmaxf(rmax, acc_S(v, mm, nn));
+          }
         }
-        row_sum = row_sum * rescale + fa4_quad_sum(rsum_local);
-        CUTE_UNROLL
-        for (int i = 0; i < size(acc_O); ++i) acc_O(i) *= rescale;
+        rmax = fa4_quad_max(rmax);
+        const float m_new = fmaxf(row_max[mm], rmax);
+
+        if (m_new == -INFINITY) {
+          // fully-masked rows so far: P = 0; stats stay -inf/0
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_S); ++v) acc_S(v, mm, nn) = 0.0f;
+          }
+        } else {
+          const float rescale = (row_max[mm] == -INFINITY)
+              ? 0.0f : __builtin_exp2f(row_max[mm] - m_new);
+          row_max[mm] = m_new;
+          float rsum_local = 0.0f;
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_S); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_S); ++v) {
+              const float p = __builtin_exp2f(acc_S(v, mm, nn) - m_new);
+              acc_S(v, mm, nn) = p;
+              rsum_local += p;
+            }
+          }
+          row_sum[mm] = row_sum[mm] * rescale + fa4_quad_sum(rsum_local);
+          CUTE_UNROLL
+          for (int nn = 0; nn < size<2>(acc_O); ++nn) {
+            CUTE_UNROLL
+            for (int v = 0; v < size<0>(acc_O); ++v) {
+              acc_O(v, mm, nn) *= rescale;
+            }
+          }
+        }
       }
 
       constexpr int kPNumel = decltype(size(acc_S))::value;
@@ -808,11 +900,11 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   }
 
   // ---- epilogue: normalize + store O (+ LSE) ----
-  const float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
   CUTE_UNROLL
-  for (int nn = 0; nn < size<2>(acc_O); ++nn) {
+  for (int mm = 0; mm < size<1>(acc_O); ++mm) {
+    const float inv_sum = (row_sum[mm] > 0.0f) ? (1.0f / row_sum[mm]) : 0.0f;
     CUTE_UNROLL
-    for (int mm = 0; mm < size<1>(acc_O); ++mm) {
+    for (int nn = 0; nn < size<2>(acc_O); ++nn) {
       CUTE_UNROLL
       for (int v = 0; v < size<0>(acc_O); ++v) {
         const int r = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
@@ -826,11 +918,11 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
   }
   if constexpr (kLSE) {
     if (col_base == 0) {
-      const float lse = (row_max == -INFINITY || row_sum == 0.0f)
-          ? -INFINITY
-          : (row_max * 0.6931471805599453f + __logf(row_sum));
       CUTE_UNROLL
       for (int mm = 0; mm < size<1>(acc_S); ++mm) {
+        const float lse = (row_max[mm] == -INFINITY || row_sum[mm] == 0.0f)
+            ? -INFINITY
+            : (row_max[mm] * 0.6931471805599453f + __logf(row_sum[mm]));
         const int r = m_row0 + 16 * (kNWarps * mm + w) + (t % 16);
         if (r < sq_b) {
           const long lse_off = (cu_q != nullptr)
@@ -859,7 +951,8 @@ extern "C" int __PREFIX__fwd(
     void *stream) {
   using Traits = Fa4FwdTraits<__BM__, __BN__, __HD__, __NWARPS__, __CAUSAL__,
                               __LOCAL__, __SOFTCAP__, __LSE__, __STAGES__,
-                              __KVRM__, __MASKFAST__>;
+                              __KVRM__, __MASKFAST__, __THRM__, __THRN__,
+                              __VALM__, __VALN__>;
   // Sq: dense = seqlen; varlen = max_seqlen_q (host-computed) for grid sizing.
   const int num_m = __PREFIX__fa4_ceil_div(Sq, Traits::kBlockM);
   dim3 grid(num_m > 0 ? num_m : 1, B * Hq);
@@ -888,6 +981,7 @@ def emit_fa4_fwd_cu(backend: Backend, dtype: str = DType.Float16,
                     is_local: bool = False, softcap: bool = False,
                     lse: bool = False, stages: int = 2,
                     v_store: str = "vt", mask_fast: bool = False,
+                    warp_m: int = None, warp_n: int = None,
                     prefix: str = "fa4_") -> str:
     """Emit a self-contained FA4-forward `.cu` for one (dtype, config) key."""
     if not isinstance(backend, MarsBackend):
@@ -896,14 +990,19 @@ def emit_fa4_fwd_cu(backend: Backend, dtype: str = DType.Float16,
     if v_store not in ("vt", "rm"):
         raise BackendFeatureError(
             f"fa4 codegen: v_store must be 'vt' or 'rm' (got {v_store!r})")
+    if warp_m is None:
+        warp_m = num_warps
+    if warp_n is None:
+        warp_n = 1
     fa4_check_geometry(tile_m, tile_n, head_dim, num_warps, stages,
-                       backend.max_smem_bytes)
+                       backend.max_smem_bytes, warp_m=warp_m, warp_n=warp_n)
     elem = ELEMENT_TYPE[dt]
     subst = {
         "ELEMENT": elem,
         "ATOM": _ATOM_FOR[dt],
         "SMEM_COPY": _SMEM_COPY[dt],
         "BM": tile_m, "BN": tile_n, "HD": head_dim, "NWARPS": num_warps,
+        "THRM": warp_m, "THRN": warp_n, "VALM": 1, "VALN": 1,
         "CAUSAL": "true" if is_causal else "false",
         "LOCAL": "true" if is_local else "false",
         "SOFTCAP": "true" if softcap else "false",

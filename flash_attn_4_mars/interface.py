@@ -90,7 +90,7 @@ def _gate(name: str, value) -> None:
 
 
 def _tile_overrides(head_dim: int = 64) -> Tuple[int, int, int, Optional[int],
-                                                 str, bool]:
+                                                 str, bool, int, int]:
     """Tile config; env overrides (FA4_TILE_M/N, FA4_NUM_WARPS, FA4_STAGES).
 
     Defaults (tuned on real hardware — see mars/reports/FA4_PERF_OPT_*.md):
@@ -102,18 +102,24 @@ def _tile_overrides(head_dim: int = 64) -> Tuple[int, int, int, Optional[int],
 
     Codegen variant env overrides (benchmarking): FA4_V_STORE (vt|rm — V smem
     layout: transposed [D,N] scalar stores vs row-major [N,D] vectorized
-    stores), FA4_MASK_FAST (1 — skip provably no-op mask loops).
+    stores), FA4_MASK_FAST (1 — skip provably no-op mask loops), FA4_WARP_M/
+    FA4_WARP_N (TiledMMA thread tiling; default warp_m = FA4_NUM_WARPS,
+    warp_n = 1 — FA2-style multi-M-band: tile_m = k*16*warp_m gives k M-bands
+    per warp, e.g. FA4_TILE_M=128 FA4_NUM_WARPS=4 -> m128 4w 2-band).
     """
     import os
     tile_m = int(os.environ.get("FA4_TILE_M", "128"))
     default_n = 64 if head_dim >= 128 else 32
     tile_n = int(os.environ.get("FA4_TILE_N", str(default_n)))
     num_warps = int(os.environ.get("FA4_NUM_WARPS", "8"))
+    warp_m = int(os.environ.get("FA4_WARP_M", str(num_warps)))
+    warp_n = int(os.environ.get("FA4_WARP_N", "1"))
     stages = os.environ.get("FA4_STAGES")
     v_store = os.environ.get("FA4_V_STORE", "rm")
     mask_fast = os.environ.get("FA4_MASK_FAST", "1") == "1"
     return (tile_m, tile_n, num_warps,
-            int(stages) if stages else None, v_store, mask_fast)
+            int(stages) if stages else None, v_store, mask_fast,
+            warp_m, warp_n)
 
 
 # ----------------------------------------------------------------------
@@ -213,16 +219,19 @@ def _get_kernel(dtype: str, head_dim: int, is_causal: bool, is_local: bool,
            os.environ.get("FA4_NUM_WARPS", "8"),
            os.environ.get("FA4_STAGES", ""),
            os.environ.get("FA4_V_STORE", "rm"),
-           os.environ.get("FA4_MASK_FAST", "1"))
+           os.environ.get("FA4_MASK_FAST", "1"),
+           os.environ.get("FA4_WARP_M", ""),
+           os.environ.get("FA4_WARP_N", "1"))
     kern = _KERNEL_CACHE.get(key)
     if kern is None:
-        tile_m, tile_n, num_warps, stages, v_store, mask_fast = \
-            _tile_overrides(head_dim)
+        tile_m, tile_n, num_warps, stages, v_store, mask_fast, \
+            warp_m, warp_n = _tile_overrides(head_dim)
         spec = Fa4Forward(get_fa4_backend(), dtype=dtype, head_dim=head_dim,
                           tile_m=tile_m, tile_n=tile_n, num_warps=num_warps,
                           is_causal=is_causal, is_local=is_local,
                           softcap=softcap, lse=lse, stages=stages,
-                          v_store=v_store, mask_fast=mask_fast)
+                          v_store=v_store, mask_fast=mask_fast,
+                          warp_m=warp_m, warp_n=warp_n)
         kern = spec.build(runtime=_runtime(), cache_dir=_STATE["cache_dir"])
         _KERNEL_CACHE[key] = kern
     return kern

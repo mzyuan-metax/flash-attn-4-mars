@@ -43,6 +43,8 @@ class Fa4FwdKey:
     stages: int
     v_store: str = "vt"
     mask_fast: bool = False
+    warp_m: int = 0  # 0 = default (num_warps, 1)
+    warp_n: int = 0
 
     def cache_tag(self) -> str:
         return (f"fa4_{self.dtype}_m{self.tile_m}_n{self.tile_n}_d{self.head_dim}"
@@ -51,7 +53,8 @@ class Fa4FwdKey:
                 f"{'_sc' if self.softcap else ''}_{'lse' if self.lse else ''}"
                 f"_s{self.stages}"
                 f"{'_vrm' if self.v_store == 'rm' else ''}"
-                f"{'_mf' if self.mask_fast else ''}")
+                f"{'_mf' if self.mask_fast else ''}"
+                f"{f'_wm{self.warp_m}wn{self.warp_n}' if self.warp_m else ''}")
 
 
 class Fa4Forward:
@@ -69,7 +72,8 @@ class Fa4Forward:
                  num_warps: int = 4, is_causal: bool = False,
                  is_local: bool = False, softcap: bool = False,
                  lse: bool = False, stages: Optional[int] = None,
-                 v_store: str = "vt", mask_fast: bool = False):
+                 v_store: str = "vt", mask_fast: bool = False,
+                 warp_m: Optional[int] = None, warp_n: Optional[int] = None):
         self.backend = backend
         self.dtype = dtype.lower()
         self.head_dim = head_dim
@@ -82,6 +86,11 @@ class Fa4Forward:
         self.lse = lse
         self.v_store = v_store
         self.mask_fast = mask_fast
+        # TiledMMA thread tiling: warp_m * warp_n == num_warps; default
+        # (num_warps, 1). warp_m > 1 with tile_m = k * 16 * warp_m gives the
+        # FA2-style multi-M-band structure (k M-bands per warp).
+        self.warp_m = num_warps if warp_m is None else warp_m
+        self.warp_n = 1 if warp_n is None else warp_n
         # dtype must have an fp32-accumulate MMA atom (fp8/fp32 rejected)
         backend.mma_atom(self.dtype, "float32")
         if stages is None:
@@ -90,10 +99,11 @@ class Fa4Forward:
                 <= backend.max_smem_bytes else 1
         self.stages = stages
         fa4_check_geometry(tile_m, tile_n, head_dim, num_warps, stages,
-                           backend.max_smem_bytes)
+                           backend.max_smem_bytes,
+                           warp_m=self.warp_m, warp_n=self.warp_n)
         self.key = Fa4FwdKey(self.dtype, tile_m, tile_n, head_dim, num_warps,
                              is_causal, is_local, softcap, lse, stages,
-                             v_store, mask_fast)
+                             v_store, mask_fast, self.warp_m, self.warp_n)
 
     @property
     def smem_bytes(self) -> int:
@@ -109,6 +119,7 @@ class Fa4Forward:
                              self.is_causal, self.is_local, self.softcap,
                              self.lse, self.stages,
                              v_store=self.v_store, mask_fast=self.mask_fast,
+                             warp_m=self.warp_m, warp_n=self.warp_n,
                              prefix=_PREFIX)
         tag = self.key.cache_tag()
         so_path = _disk_cache_path(cache_dir, tag, cu)
