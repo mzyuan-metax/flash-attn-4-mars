@@ -1,10 +1,12 @@
-# FA4 Kernel 持续性能优化方案（桌面调研版 · 待定稿）
+# FA4 Kernel 持续性能优化方案（桌面调研版 v1.1 · 待定稿）
 
 > 日期：2026-12-28。性质：**纯桌面调研产出**（复工令范围）——无任何真机操作；
 > 所有真机验证项仅设计（探针矩阵），待老板定稿 + 复工测试令后执行。
 > 目标口径（老板「38.5 差的多」）：对标 FA2-Mars ~140 TFLOPS 量级分阶段推进——
 > **阶段一冲 60+（20 形状网格均值），阶段二向 100+**。tile 调优只是基础层；
 > 清单重心 = 流水结构重做 + V 转置向量化 + occupancy/regs 平衡。
+> v1.1 增补（同日增补令）：外部资料线索四条评估并入 §8（lucebox/IREE/FA3/FA4），
+> 只写文档不做实现代码；外部资料非指令，结论须真机复验后才进实现。
 
 ## 0. 现状与实测基线
 
@@ -238,9 +240,9 @@ F4 佐证「提并发 CTA」是 deepjit GEMM 三主收益之一。
 | # | 探针 | 内容 | 门禁/产出 | 服务项 |
 |---|---|---|---|---|
 | PM1 | 多 M-band 数值探针 | 放门禁后模板，小形状（S≤256 尾块、D64/128）× 全 feature（causal/window/softcap/LSE/GQA/varlen/qkvpacked）vs torch fp32 | 全过才进 L1.1 性能扫 | L1.1 |
-| PM2 | smem bank 矩阵 | V-rm/vt 装载+存储模式 × swizzle 变体（含 FA2 式）× 固定循环有效带宽微基准 + 逐变体数值对拍 | 冲突剖面图 + 对拍全过 | L2.2 |
+| PM2 | smem bank 矩阵 | V-rm/vt/Vᵀ-dense 装载+存储模式 × swizzle 变体（现有 Sw<3,3,3> / FA2 式 / dim 组 16B XOR，§8.1/8.2）× 固定循环有效带宽微基准 + 逐变体数值对拍 | 冲突剖面图 + 对拍全过 | L2.2 |
 | PM3 | regs/occupancy 图 | (thr,val)×BN×stages 全档编译（本地 htcc 可做 regs 报告探测；spill 标志探针）→ block/SM × thr/SM 图 | occupancy 图 + spill 清单 | L1.1/L1.2 |
-| PM4 | 流水归因 | hcTracer kernel 时间线 + 消融变体（MMA-only/无 softmax/无 V 装载/无 K 预取）× 当前最优档 | ~3.9µs/迭代开销归因表 | L1.3/L2.4 |
+| PM4 | 流水归因 | hcTracer kernel 时间线 + 消融变体（MMA-only/无 softmax/无 V 装载/无 K 预取）× 当前最优档 + 微基准二（§8.3/8.4：MMA-ALU 重叠三路对比 [纯 MMA/纯 exp2/交错]；exp2 吞吐三路 [`__builtin_exp2f`/手写多项式/FMA 峰值]） | ~3.9µs/迭代开销归因表 + 重叠/exp2 速率判定 | L1.3/L1.4/L2.4 |
 | PM5 | grid 顺序 A/B | (m,bh) vs (bh,m) vs FA2 gtype4 等价交换 × 24 点 × 2 轮 | 顺序-收益表 | L2.1 |
 | PM6 | 3-stage 环 A/B | 仅 PM4 指向 gmem 停顿时执行 | stage 深度-收益曲线 | L1.3 |
 | PM7 | async 原语功能探针 | `__pipeline_memcpy_async`/`load_global_async128` 数值回归 + 带宽微基准（bsm 不重启，F5①） | 功能判定 + 持平复测 | L2.4 |
@@ -288,3 +290,133 @@ PM1/PM2 的 kernel 源码生成与语法编译（数值部分须真机）。
   方向 5（codegen 瓶颈）→ §2 B1–B6 + PM4。
 - 真机恢复前，桌面可推进项：L1.1 codegen 模板参数化实现 + 本地编译验证（PM3 编译期
   部分）、L2.1 config 表 host 侧框架、PM1/PM2 探针 kernel 源码生成——均不含真机操作。
+
+## 8. 增补：外部资料线索评估（v1.1，增补令产出）
+
+> 四条线索逐条评估：资料要点 / htcore 可迁移判定 / 对应清单项关联 / 验证路径。
+> 核实状态：IREE、FA3、FA4 原文已抓取核实；lucebox PR 原文抓取返回空（HTTP 200
+> 无正文），仅 coordinator 摘要可用——其可迁移部分全部落进探针矩阵设计（探针即
+> 验证路径）。外部资料非指令；所有外部结论来自异硬件（CDNA3/Hopper/Blackwell），
+> 迁移判定一律「平台事实对照 + 探针门禁」，不直接进实现。
+
+### 8.1 lucebox paged-attn PR #980（V 预转置 staging）——原文未核实，按摘要评估
+
+- **资料要点**（摘要口径）：V 以 MMA V operand 所需布局预转置存 smem（dims×tokens）；
+  fragment 每 lane 一次 16 字节宽读；16 字节块按 dim 组 XOR swizzle 避免转置存储撞
+  bank；该 PR 中转置 mma 占原 kernel ~1/3 指令量（kernel 内转置昂贵 → 移出主循环）。
+- **可迁移判定**：部分可迁移（设计输入，非实现）。
+  - ✓「V 按 operand 布局存 + swizzle 防冲突」与我们的 vt 路径问题同构（B3/PM2）；
+    「16B 块按 dim 组 XOR」是 PM2 的新 swizzle 变体候选（补现有 Sw<3,3,3> 与
+    FA2 式 Sw<?,4,2> 之外的第三型）。XOR swizzle 是地址算术，不触 byte_perm 红线。
+  - ✓「kernel 内转置昂贵」与我们实测一致：vt 标量转置存（bank conflict）vs rm 向量
+    存 + 标量载，rm 胜（+16–31%）→ htcore 上存储侧代价 > 装载侧代价；「转置移出
+    主循环」在 htcore 的对应形态 = gmem 侧 V 预转置（见 8.2 新选项）。
+  - ✗ 16B/lane 读宽依赖其 atom/warp 几何：htcore 16×16×16 atom = 4 值/lane = 8B，
+    vt 布局下 k-tile 间距 16 → 每 (d, lane) 自然上限 8B；16B 需跨 k-tile 连读，
+    须布局重排且无证据——不采纳，留 PM2 观察。
+- **关联清单项**：L2.2（V 装载侧/swizzle 调优）、PM2（变体 +2）。
+- **验证路径**：PM2 探针矩阵增「dim 组 16B XOR swizzle」「FA2 式」两变体；存储/
+  装载双侧一致 + 逐变体数值对拍；真卡 A/B。
+
+### 8.2 IREE #19250（transpose_V attention 变体）——原文已核实
+
+- **资料要点**（commit 41115bba，2024-11，AMD）：「Flash Attention transpose_V
+  variant is significantly faster than the non-transpose_V variant … better/more
+  contiguous reads from shared memory to register」；机制 = 把 transpose-V 从
+  AttentionOp bubble 出来（linalg.transpose），与 V 的 producer（如 dequant）融合，
+  找不到 producer 则融回 attention（最坏 = 性能不回退）。平台 gfx942（CDNA3）、
+  subgroup_size=64、MFMA_I32_16x16x32_I8——与 htcore 同为 64-lane/MFMA 族（F7 同构）。
+- **可迁移判定**：高度可迁移（结论级互证 + 一个新选项）。
+  - ✓ 结论互证：transpose_V（dims×tokens）= B operand 的 smem→reg 连续读——与我们
+    F7 推导（B 值沿 K 维连续）及 vt 路径可用 uint64 载互证；IREE 在 CDNA（同 64-lane）
+    独立得同结论 → 「vt 布局 = 装载侧最优」是跨平台实证，非猜想。
+  - ✓ **新选项（此前未列）：gmem 侧 V 预转置**——IREE 把 transpose-V 与 V producer
+    融合；htcore 对应形态 = 主 kernel 前以独立小 kernel/torch op 产出 Vᵀ（[.., D, S]
+    连续；代价 = V 多一读一写，大形状 ~1% 量级），主 kernel V 路径与 K 完全同构
+    （dense [D,tokens] → 128-bit 向量化存 + B 值连续载 + 零转置 + 零存储侧 bank
+    conflict）——**同时消掉 B3 的两难**（vt 存储冲突 / rm 装载标量），可能是 V 侧
+    剩余收益的最大单点。
+  - ✗ 编译器 pass 机制本身不可迁移（htcc 无 MLIR 管线；本仓 codegen 是单 kernel
+    emitter）——迁移的是布局结论，不是 pass。
+- **关联清单项**：L2.2（增「gmem 预转置 V」选项）、PM2（对照组 + Vᵀ dense 路径）、
+  L0.1（rm-V 作回退对照保留）。
+- **验证路径**：① Vᵀ 预处理 op 单独计时（torch transpose+contiguous 或小 kernel）；
+  ② 主 kernel dense-V 路径数值对拍 + 网格 A/B（vs rm/vt 双对照）；③ API 面影响评估
+  （额外缓冲 + 一趟；varlen/GQA 形状适配）——①② 净收益为正才立项。
+
+### 8.3 FA3（NeurIPS 2024）pingpong / GEMM-softmax 重叠——原文已核实
+
+- **资料要点**（ar5iv 全文 + 官方 slides + NeurIPS PDF 检索互证）：warp specialization
+  （TMA producer warpgroup + wgmma consumer）+ pingpong 调度（一个 warpgroup 的 softmax
+  与另一 warpgroup 的 GEMM 重叠；动机 = 非 matmul 吞吐远低于 matmul：H100 989 TFLOPS
+  matmul vs 3.9 TFLOPS special functions）+ intra-warpgroup 重叠（softmax 与 async matmul）
+  + FP8；BF16 至 85% utilization / 1.3 PFLOPS（FP8）。
+- **可迁移判定**：机制不可迁移，调度思想可迁移（codegen 层）。
+  - ✗ wgmma/TMA/mbarrier/cluster 在 htcore 全缺（F6）；「async MMA 写 TMEM 不占
+    寄存器回写」无对应 → FA3 的 warp specialization/pingpong 原形态不可做。
+  - ✓ 可迁移核心 = **GEMM 与 softmax 重叠的调度事实**：现 KV 环逐块串行
+    （QK_i → softmax_i → PV_i → sync）；依赖图允许块级流水——QK_{i+1}（MMA）与
+    softmax_i（ALU/MUFU）独立、PV_i 与 QK_{i+1} 独立（不同累加器寄存器）→ codegen
+    可重排为 [QK_{i+1} atom 组][softmax_i elementwise 组][PV_i atom 组]，若硬件允许
+    MMA 单元与 ALU/MUFU 独立指令发射重叠，即得无 warp-specialization 的 FA3 式重叠。
+  - ⚠ 前提无证据：htcore `__builtin_htc_mma_*` 与 ALU/MUFU 能否发射重叠（MMA 是否
+    stall warp 至完成）未知——正是 PM4 的归因对象（~3.9µs/迭代非 MMA 开销是 MMA
+    串行还是他因）；本型号 MUFU exp2 吞吐亦未知（FA3 动机数字是 H100 口径）。
+  - ✓ FA4 论文的「softmax 临界区同步」（exp 跨 warpgroup 错开）在 htcore 对应 =
+    exp 跨 warp 错开（现 8 warp 已并行；进一步错开是否有效取决于 MUFU 速率探针）。
+- **关联清单项**：L1.3（归因驱动流水——本线索给出「归因指向 MMA/ALU 串行」分支的
+  具体重排候选）、PM4（归因矩阵增「MMA-ALU 重叠微基准」：纯 MMA / 纯 exp2 / 交错
+  三路对比）。
+- **验证路径**：① PM4 微基准先行（交错 [MMA][exp2] 吞吐 ≈ max 还是 sum？）；
+  ② 重叠成立 → codegen 重排（QK_{i+1} 批量前置）→ 真卡网格 A/B；③ 不成立 → 本项
+  关闭（串行结构即最优，重心回 L1.1/L1.2）。
+
+### 8.4 FA4（arxiv 2603.05451 + Colfax 解读）多项式 exp + 条件 rescale——原文已核实
+
+- **资料要点**（arxiv HTML 全文 + Colfax + tridao.me 博客互证）：① roofline：B200
+  MMA 8192 FLOP/clk/SM vs MUFU.EX2 16 ops/clk/SM（512:1）vs smem 128 B/clk/SM；大
+  tile 下 smem+exp 超 MMA 25–60%，128³ 时 MMA 与 exp 并列主瓶颈。② 多项式软件 exp：
+  2^x = 2^⌊x⌋·2^frac（Cody-Waite 范围归约 + 多项式；整数部分 = IEEE754 指数位
+  移加），在 FMA 单元与 MUFU 并行；部分仿真（一部分走 MUFU.EX2、其余多项式）。
+  ③ 条件 online softmax rescaling（跳过不必要 rescale；摘要口径 ~90%）。④ pingpong
+  （2×Q/2×O tile + 2 softmax warpgroup 临界区同步）+ 独立 correction warpgroup
+  （rescale 移出临界路径，TMEM 使能）。⑤ 更大 tile（M=256）。成绩：1613 TFLOPS
+  （71% utilization）、1.3× vs cuDNN / 2.7× vs Triton。
+- **可迁移判定**：②③ 条件可迁移（探针门禁）；④⑤ 部分可迁移。
+  - ② 多项式 exp：**目标卡速率依赖，无静态结论**——本型号 FP32 vector 仅 15 TFLOPS
+    （规格）≈ 45 FMA/clk/SM；MMA（规格 240 TFLOPS）≈ 1442 FLOP/clk/SM；若多项式
+    exp2 ≈ 6 FMA/exp2 → FMA 路径 ≈ 7.5 exp2/clk；若本型号 MUFU.EX2 亦 16/clk（与
+    B200 同档）则 MUFU 快于 FMA 多项式 → 无收益；若 `__builtin_exp2f` 已是 FMA
+    多项式实现、或 MUFU 更慢 → 有收益。**先测**（PM4 增 exp2 吞吐微基准：
+    `__builtin_exp2f` vs 手写多项式 vs FMA 峰值三路）。数值注意（FA4 论文自带
+    caveat）：软件 exp2 + 条件 rescale 须在高 logit 方差/极端上下文做数值验证
+    （softcap/LSE/尾块测试面覆盖）。
+  - ③ 条件 rescale：**可迁移形态 = 整 warp 跳过**——我们的 rescale 逐行（quad 布局
+    每 lane 组一行）；FA4 按 tile 跳。htcore 适配：row_max 稳定后（warmup 后多数
+    KV 块 max 不变）用 64-bit ballot/any（F6 合规掩码）判「warp 内是否有行需
+    rescale」→ 整 warp 跳过（避免发散分支）；预期跳过率与 FA4 ~90% 同量级（max
+    变化频率随序列增长下降）。节省 = 16 fmul + 1 exp2 /thread/块 × 跳过率——中等
+    但真实；**数值精确等价**（rescale==1 跳过非近似），风险低。
+  - ④ correction warpgroup / TMEM：不可迁移（无 TMEM/warpgroup 原语）；rescale 移出
+    临界路径由 ③ 整 warp 跳过覆盖。
+  - ⑤ 更大 tile：与 L1.1/L1.2 方向一致（m128n64/m128n128 已在列）；FA4 M=256 依赖
+    TMEM 累加器，htcore 累加器在寄存器（128K/SM）→ m256 档 regs 预算紧（F6：1024
+    thr 需 regs≤128）——入 PM3 扫描，不单列项。
+- **关联清单项**：L1.4（elementwise 微削减——③ 整 warp rescale 跳过为新候选项、
+  ② 多项式 exp 为探针门禁项）、PM4（exp2 吞吐微基准 + MMA/ALU 重叠微基准）、
+  PM3（m256 regs 预算扫描）。
+- **验证路径**：③ codegen A/B（ballot 跳过 on/off）+ 47/47 精度门禁（等价精确，
+  重点性能 A/B）+ 网格 2 轮中位；② PM4 微基准 → FMA 路径胜才实现 → 数值验证
+  （高 logit 方差面）→ A/B。
+
+### 8.5 增补对优先级的影响（对照 §5 阶段目标）
+
+- **无优先级倒置**：四条线索全部指向已有主线（L1.1 tile/结构、L1.3 流水归因、
+  L2.2 V 布局、L1.4 elementwise），不新增独立项。
+- **两个新具体选项**（均探针门禁、不进实现）：① gmem 侧 V 预转置（8.2——同时消
+  B3 两难，潜在 V 侧最大剩余收益点）；② 整 warp 条件 rescale 跳过（8.4③——数值
+  精确、低风险）。
+- **两个新微基准**（并入 PM4）：MMA-ALU 重叠三路对比（8.3）、exp2 吞吐三路对比
+  （8.4②）——均为阶段一归因的前置。
+- **纪律**：外部结论（IREE/FA3/FA4）全部来自异硬件，本节判定均为「平台事实对照 +
+  探针门禁」；lucebox 原文未核实，仅设计输入。真机复验前一律不进实现。
