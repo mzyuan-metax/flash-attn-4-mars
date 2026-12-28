@@ -70,16 +70,11 @@ def fa4_check_geometry(tile_m: int, tile_n: int, head_dim: int,
     if stages not in (1, 2):
         raise BackendFeatureError(f"fa4: stages must be 1 or 2 (got {stages})")
     nthr = num_warps * 64
-    # vectorized KV staging: kBlockN*kHeadDim/8 128-bit chunks split evenly
-    # across kNThreads (register-prefetch buffers are unrolled per thread).
-    if (tile_n * head_dim // 8) % nthr != 0:
-        raise BackendFeatureError(
-            f"fa4: KV tile chunks ({tile_n}*{head_dim}/8={tile_n * head_dim // 8}) "
-            f"must divide evenly across {nthr} threads")
-    if (tile_m * head_dim // 8) % nthr != 0:
-        raise BackendFeatureError(
-            f"fa4: Q tile chunks ({tile_m}*{head_dim}/8={tile_m * head_dim // 8}) "
-            f"must divide evenly across {nthr} threads")
+    # Vectorized staging: 128-bit chunks are distributed across kNThreads
+    # with a ceil chunk count; the staging helpers guard chunks beyond the
+    # tile, so totals need not divide evenly and may even be below the
+    # thread count (predicated configs, e.g. BM=128/BN=32 with 8 warps —
+    # half the threads idle on staging, which is the accepted trade).
     smem = fa4_smem_bytes(tile_m, tile_n, head_dim, stages)
     if smem > max_smem_bytes:
         raise BackendFeatureError(
@@ -175,7 +170,11 @@ __device__ __forceinline__ void fa4_sts_rm(Element *__restrict__ smem,
     const int chunk = tidx + c * NTHR;
     const int r = chunk / CPR;
     const int d0 = (chunk % CPR) * 8;
-    *(fa4_vec4_t *)(smem + fa4_swz(r * HD + d0)) = buf[c];
+    // chunk guard: only live when total chunks do not fill NTHR exactly
+    // (predicated configs); exact-fit configs keep the plain store.
+    if (chunk < ROWS * CPR) {
+      *(fa4_vec4_t *)(smem + fa4_swz(r * HD + d0)) = buf[c];
+    }
   }
 }
 
@@ -193,8 +192,10 @@ __device__ __forceinline__ void fa4_sts_vt(Element *__restrict__ smem,
     const int n = chunk / CPR;
     const int d0 = (chunk % CPR) * 8;
     const Element *e = (const Element *)&buf[c];
+    if (chunk < ROWS * CPR) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) smem[fa4_swz((d0 + j) * bnp + n)] = e[j];
+      for (int j = 0; j < 8; ++j) smem[fa4_swz((d0 + j) * bnp + n)] = e[j];
+    }
   }
 }
 """
@@ -215,8 +216,10 @@ struct Fa4FwdTraits {
   // Skip provably no-op mask loops (KV-tail mask on non-tail blocks;
   // causal mask on fully-unmasked blocks).
   static constexpr bool kMaskFast = MASKFAST_;
-  // 128-bit chunks per thread for one KV tile (geometry-gated to divide evenly)
-  static constexpr int kKVChunks = kBlockN * kHeadDim / 8 / kNThreads;
+  // 128-bit chunks per thread for one KV tile (ceil; the staging helpers
+  // guard chunks beyond the tile, so non-dividing totals are allowed)
+  static constexpr int kKVChunks =
+      (kBlockN * kHeadDim / 8 + kNThreads - 1) / kNThreads;
   static constexpr bool kIs_causal = CAUSAL_;
   static constexpr bool kIs_local = LOCAL_;
   static constexpr bool kSoftcap = SOFTCAP_;
@@ -395,7 +398,8 @@ fa4_fwd_kernel(const Element *__restrict__ Q, const Element *__restrict__ K,
 
   // ---- Q: gmem -> register buffer -> smem -> register fragments (hoisted) ----
   {
-    constexpr int kQChunks = kBlockM * kHeadDim / 8 / kNThreads;
+    constexpr int kQChunks =
+        (kBlockM * kHeadDim / 8 + kNThreads - 1) / kNThreads;
     fa4_vec4_t qbuf[kQChunks];
     const int q_valid = (sq_b - m_row0 < kBlockM) ? (sq_b - m_row0) : kBlockM;
     fa4_gmem_load<kBlockM, kHeadDim, kNThreads, kQChunks>(
