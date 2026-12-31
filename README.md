@@ -39,8 +39,8 @@ Core capabilities:
 
 | Category | Coverage | List |
 |---|---|---|
-| Function APIs | 4 supported + 13 gate-rejection classes + 1 documented stub | [FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
-| Operators | 47/47 real-card test cases pass | [FA4_PERFORMANCE.md](mars/reports/FA4_PERFORMANCE.md) |
+| Function APIs | 4/5 supported — 80.0% (the 1 unsupported item is a documented stub, reason attached) | [api-coverage.md](mars/reports/api-coverage.md); per-item detail: [FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
+| Operators | 11/17 supported — 64.7% (all 6 unsupported items gate-rejected with reasons); real-card matrix 47/47 PASS | [ops-coverage.md](mars/reports/ops-coverage.md); per-item detail: [FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
 
 **Performance — FlashAttention-4 comparison** (Mars GPU, fp16, head_dim 64/128, hidden=2048, batch=16384/seqlen, causal on/off; 20 shapes S=512..8192, excluding one-time `htcc` compile):
 
@@ -103,6 +103,7 @@ python -m pip install --no-index dist/flash_attn_4_mars-*.whl
 ## 6. Verification
 
 ```bash
+bash mars/tests/run_all.sh                     # one-click runner: env setup + repo self-check + full matrix (FA4_SMOKE=1 smoke, FA4_BENCH=1 adds benchmark)
 source /etc/profile.d/hpcc.sh
 export LD_LIBRARY_PATH=/opt/hpcc/ompi/lib:/opt/hpcc/lib64:/opt/hpcc/lib:$LD_LIBRARY_PATH
 export CUDA_VISIBLE_DEVICES=<free_gpu_index>
