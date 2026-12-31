@@ -39,8 +39,8 @@
 
 | 覆盖类别 | 覆盖率 | 清单 |
 |---|---|---|
-| 函数 API | 4 个支持 + 13 类门禁拒绝 + 1 个文档化 stub | [FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
-| 算子 | 47/47 真卡测试用例通过 | [FA4_PERFORMANCE.md](mars/reports/FA4_PERFORMANCE.md) |
+| 函数 API | 4/5 支持——80.0%（1 项不支持为文档化 stub，附原因） | [api-coverage.md](mars/reports/api-coverage.md)；逐项明细：[FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
+| 算子 | 11/17 支持——64.7%（6 项不支持均门禁拒绝并附原因）；真卡矩阵 47/47 通过 | [ops-coverage.md](mars/reports/ops-coverage.md)；逐项明细：[FA4_API_COVERAGE.md](mars/reports/FA4_API_COVERAGE.md) |
 
 **性能 — FlashAttention-4 对比**（Mars GPU，fp16，head_dim 64/128、hidden=2048、batch=16384/seqlen、causal 开/关共 20 形状点，S=512..8192，不含首次一次性 `htcc` 编译时间）：
 
@@ -103,6 +103,7 @@ python -m pip install --no-index dist/flash_attn_4_mars-*.whl
 ## 6. 验证
 
 ```bash
+bash mars/tests/run_all.sh                     # 一键 runner：环境编排 + 仓库结构自检 + 全矩阵（FA4_SMOKE=1 冒烟、FA4_BENCH=1 追加基准）
 source /etc/profile.d/hpcc.sh
 export LD_LIBRARY_PATH=/opt/hpcc/ompi/lib:/opt/hpcc/lib64:/opt/hpcc/lib:$LD_LIBRARY_PATH
 export CUDA_VISIBLE_DEVICES=<空闲 GPU 编号>
